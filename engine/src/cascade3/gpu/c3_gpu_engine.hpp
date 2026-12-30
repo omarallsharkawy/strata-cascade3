@@ -58,6 +58,7 @@
 #include "../attn/c3_attn_ref.hpp"      // C3AttnDims, the KV plane layout, BF16 helpers
 #include "../moe/c3_moe_ref.hpp"        // C3MoeDims (the MoE tensor layout)
 #include "../quant/c3_q4g32.hpp"        // the .c3q row format and the Q4G32 expert byte sizes
+#include "../quant/c3_ggml_quants.hpp"  // GGML Q2_0 & IQ4_NL expert byte sizes
 #include "../quant/c3_kv_quant.hpp"     // C3KvDtype: the KV planes' storage dtype + byte rates
 #include "../plan/c3_memory_plan.hpp"   // the prefill-chunk scratch model and the chunk asks
 #include "c3_gpu_sampling.hpp"          // C3SampleParams (the shared sampling knobs; plain C++)
@@ -91,7 +92,17 @@ inline constexpr int kC3GpuVocab = 131072;
 // the pinned store and the VRAM pool and runs the warp-per-row quant GEMV instead of cuBLAS
 // on the routed experts; the trunk stays BF16/FP32 either way (a pack that quantized the
 // trunk dequantizes it on the host at load, so the card's trunk path never changes).
-enum class C3GpuExpertDtype { BF16, Q4G32 };
+enum class C3GpuExpertDtype {
+    BF16,
+    Q4G32,
+    GGML_Q2_0,    // up=Q2_0, down=Q2_0 (LayerFit-Q2_0, 2.68 MiB/expert)
+    GGML_Q2_0_M,  // up=Q2_0, down=IQ4_NL (Plato-v1-Uncensored-16GB-Q2_0_M, 4.01 MiB/expert)
+    GGML_IQ4_NL,  // up=IQ4_NL, down=IQ4_NL (5.35 MiB/expert)
+};
+
+inline bool c3_gpu_expert_is_quant(C3GpuExpertDtype dtype) {
+    return dtype != C3GpuExpertDtype::BF16;
+}
 
 // ---- config ----
 
@@ -148,13 +159,44 @@ inline size_t c3_gpu_routed_expert_bytes_q4g32(int hidden, int moe_intermediate)
     return static_cast<size_t>(quant::c3_q4g32_expert_bytes(hidden, moe_intermediate));
 }
 
+inline size_t c3_gpu_routed_expert_up_bytes_of(C3GpuExpertDtype dtype, int hidden,
+                                               int moe_intermediate) {
+    switch (dtype) {
+    case C3GpuExpertDtype::Q4G32:
+        return static_cast<size_t>(quant::c3_q4g32_expert_up_bytes(hidden, moe_intermediate));
+    case C3GpuExpertDtype::GGML_Q2_0:
+    case C3GpuExpertDtype::GGML_Q2_0_M:
+        return quant::c3_ggml_q2_0_tensor_bytes(moe_intermediate, hidden);
+    case C3GpuExpertDtype::GGML_IQ4_NL:
+        return quant::c3_ggml_iq4_nl_tensor_bytes(moe_intermediate, hidden);
+    case C3GpuExpertDtype::BF16:
+    default:
+        return static_cast<size_t>(hidden) * static_cast<size_t>(moe_intermediate) * 2u;
+    }
+}
+
+inline size_t c3_gpu_routed_expert_down_bytes_of(C3GpuExpertDtype dtype, int hidden,
+                                                 int moe_intermediate) {
+    switch (dtype) {
+    case C3GpuExpertDtype::Q4G32:
+        return static_cast<size_t>(hidden) * quant::c3_q4g32_row_bytes(moe_intermediate);
+    case C3GpuExpertDtype::GGML_Q2_0:
+        return quant::c3_ggml_q2_0_tensor_bytes(hidden, moe_intermediate);
+    case C3GpuExpertDtype::GGML_Q2_0_M:
+    case C3GpuExpertDtype::GGML_IQ4_NL:
+        return quant::c3_ggml_iq4_nl_tensor_bytes(hidden, moe_intermediate);
+    case C3GpuExpertDtype::BF16:
+    default:
+        return static_cast<size_t>(hidden) * static_cast<size_t>(moe_intermediate) * 2u;
+    }
+}
+
 // One routed expert's bytes in the given storage dtype - the pool slot's stride and the
 // pinned store's per-expert stride.
 inline size_t c3_gpu_routed_expert_bytes_of(C3GpuExpertDtype dtype, int hidden,
                                             int moe_intermediate) {
-    return dtype == C3GpuExpertDtype::Q4G32
-               ? c3_gpu_routed_expert_bytes_q4g32(hidden, moe_intermediate)
-               : c3_gpu_routed_expert_bytes(hidden, moe_intermediate);
+    return c3_gpu_routed_expert_up_bytes_of(dtype, hidden, moe_intermediate) +
+           c3_gpu_routed_expert_down_bytes_of(dtype, hidden, moe_intermediate);
 }
 
 // The pinned backing store's size for a whole expert set (what cudaHostAlloc must hold).
@@ -364,7 +406,7 @@ inline int c3_cpu_miss_default_threads() {
 inline bool c3_cpu_miss_active(const C3CpuExpertsEnv& env, int resident_slots, int total_experts,
                                C3GpuExpertDtype dtype, int pool_slots) {
     if (env.mode == C3CpuExpertsMode::Off) return false;
-    if (dtype != C3GpuExpertDtype::Q4G32) return false;
+    if (!c3_gpu_expert_is_quant(dtype)) return false;
     if (total_experts <= 0 || resident_slots >= total_experts) return false;
     return pool_slots >= C3MoeDims::kTopK;
 }

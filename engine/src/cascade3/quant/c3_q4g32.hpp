@@ -296,6 +296,12 @@ enum : uint8_t {
     kC3Q4DtypeQ8G32 = 3,      // the v2 trunk/lm_head format; c3_q8g32.hpp owns it
     kC3Q4DtypeQ3G64A = 4,     // the 3.5-bpw affine expert format; c3_qg64a.hpp owns it
     kC3Q4DtypeQ2G64A = 5,     // the 2.5-bpw affine expert format; c3_qg64a.hpp owns it
+    // In-memory GGUF entry tags (never emitted by .c3q writers; PackSource maps GGUF tensors here)
+    kC3Q4DtypeF16 = 6,
+    kC3Q4DtypeGgmlQ4_0 = 7,
+    kC3Q4DtypeGgmlQ5_0 = 8,
+    kC3Q4DtypeGgmlIQ4_NL = 9,
+    kC3Q4DtypeGgmlQ2_0 = 10,
 };
 
 // The Q8G32 row group's on-disk size (2-byte FP16 scale + 32 int8).  The container stays

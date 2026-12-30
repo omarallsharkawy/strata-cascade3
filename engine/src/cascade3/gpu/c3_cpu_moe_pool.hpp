@@ -65,6 +65,7 @@
 
 #include "../quant/c3_q4g32.hpp"
 #include "../quant/c3_q4g32_avx2.hpp"
+#include "../quant/c3_ggml_quants.hpp"
 
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
 #include <immintrin.h>
@@ -75,6 +76,13 @@
 
 namespace strata::cascade3 {
 namespace gpu {
+
+enum class C3CpuExpertKind : uint8_t {
+    Q4G32 = 0,
+    GGML_Q2_0 = 1,    // up=Q2_0, down=Q2_0 (LayerFit-Q2_0)
+    GGML_Q2_0_M = 2,  // up=Q2_0, down=IQ4_NL (Plato-v1-Uncensored-16GB-Q2_0_M)
+    GGML_IQ4_NL = 3,  // up=IQ4_NL, down=IQ4_NL
+};
 
 struct C3CpuExpertJob {
     const uint8_t* expert = nullptr;  // slot base: moe_inter up rows, then d_model down rows
@@ -100,8 +108,9 @@ public:
 
     // The blocking convenience: dispatch both passes, return when they are done.
     void run_experts(const C3CpuExpertJob* jobs, int n_jobs, const float* x_norm,
-                     int d_model, int moe_inter, size_t up_bytes) {
-        start_async(jobs, n_jobs, x_norm, d_model, moe_inter, up_bytes);
+                     int d_model, int moe_inter, size_t up_bytes,
+                     C3CpuExpertKind kind = C3CpuExpertKind::Q4G32) {
+        start_async(jobs, n_jobs, x_norm, d_model, moe_inter, up_bytes, kind);
         wait();
     }
 
@@ -109,7 +118,8 @@ public:
     // array and every buffer it points at must stay valid until wait() returns.  One
     // dispatch in flight at a time (wait() before the next start_async).
     void start_async(const C3CpuExpertJob* jobs, int n_jobs, const float* x_norm,
-                     int d_model, int moe_inter, size_t up_bytes);
+                     int d_model, int moe_inter, size_t up_bytes,
+                     C3CpuExpertKind kind = C3CpuExpertKind::Q4G32);
 
     // Blocks until the in-flight dispatch completes.  On a dormant pool it returns
     // immediately (the passes already ran on the calling thread).
@@ -154,8 +164,9 @@ private:
     int d_model_ = 0;
     int moe_inter_ = 0;
     size_t up_bytes_ = 0;
-    size_t up_rb_ = 0;    // c3_q4g32_row_bytes(d_model_)
-    size_t down_rb_ = 0;  // c3_q4g32_row_bytes(moe_inter_)
+    size_t up_rb_ = 0;    // up projection row bytes
+    size_t down_rb_ = 0;  // down projection row bytes
+    C3CpuExpertKind kind_ = C3CpuExpertKind::Q4G32;
     int p1_chunks_ = 0;
     int p2_chunks_ = 0;
     int participants_ = 0;
@@ -210,23 +221,40 @@ inline C3CpuMoePool::~C3CpuMoePool() {
 
 inline void C3CpuMoePool::start_async(const C3CpuExpertJob* jobs, int n_jobs,
                                       const float* x_norm, int d_model, int moe_inter,
-                                      size_t up_bytes) {
+                                      size_t up_bytes, C3CpuExpertKind kind) {
     jobs_ = jobs;
     n_jobs_ = n_jobs;
     x_ = x_norm;
     d_model_ = d_model;
     moe_inter_ = moe_inter;
     up_bytes_ = up_bytes;
-    up_rb_ = quant::c3_q4g32_row_bytes(d_model_);
-    down_rb_ = quant::c3_q4g32_row_bytes(moe_inter_);
+    kind_ = kind;
+    switch (kind_) {
+    case C3CpuExpertKind::Q4G32:
+        up_rb_ = quant::c3_q4g32_row_bytes(d_model_);
+        down_rb_ = quant::c3_q4g32_row_bytes(moe_inter_);
+        break;
+    case C3CpuExpertKind::GGML_Q2_0:
+        up_rb_ = quant::c3_ggml_q2_0_row_bytes(d_model_);
+        down_rb_ = quant::c3_ggml_q2_0_row_bytes(moe_inter_);
+        break;
+    case C3CpuExpertKind::GGML_Q2_0_M:
+        up_rb_ = quant::c3_ggml_q2_0_row_bytes(d_model_);
+        down_rb_ = quant::c3_ggml_iq4_nl_row_bytes(moe_inter_);
+        break;
+    case C3CpuExpertKind::GGML_IQ4_NL:
+        up_rb_ = quant::c3_ggml_iq4_nl_row_bytes(d_model_);
+        down_rb_ = quant::c3_ggml_iq4_nl_row_bytes(moe_inter_);
+        break;
+    }
     p1_chunks_ = n_jobs > 0 ? (n_jobs * moe_inter + kRowChunk - 1) / kRowChunk : 0;
     p2_chunks_ = n_jobs > 0 ? (n_jobs * d_model + kRowChunk - 1) / kRowChunk : 0;
     p1_next_.store(0, std::memory_order_relaxed);
     p2_next_.store(0, std::memory_order_relaxed);
     const size_t need = n_jobs > 0 ? static_cast<size_t>(n_jobs) * static_cast<size_t>(moe_inter) : 0;
     if (h_.size() < need) h_.resize(need);  // caller-thread allocation, before the wake bump
-    if (!quant::c3_q4g32_cols_ok(d_model_) || !quant::c3_q4g32_cols_ok(moe_inter_)) {
-        // A shape the Q4G32 format does not apply to: zero the outputs rather than let
+    if (up_rb_ == 0 || down_rb_ == 0) {
+        // A shape the selected quant format does not apply to: zero the outputs rather than let
         // pass 2 read scratch a real dispatch never wrote.
         for (int j = 0; j < n_jobs; ++j) {
             if (jobs_[j].out != nullptr)
@@ -313,7 +341,18 @@ inline void C3CpuMoePool::run_pass1_chunk(int chunk) {
         const uint8_t* base = jobs_[job].expert + static_cast<size_t>(row) * up_rb_;
         float* dst = h_.data() + static_cast<size_t>(job) * static_cast<size_t>(moe_inter_) + row;
         const float* xj = jobs_[job].x != nullptr ? jobs_[job].x : x_;
-        quant::c3_q4g32_gemv_rows_cpu(base, xj, d_model_, take, dst, /*apply_squ_relu=*/true);
+        switch (kind_) {
+        case C3CpuExpertKind::Q4G32:
+            quant::c3_q4g32_gemv_rows_cpu(base, xj, d_model_, take, dst, /*apply_squ_relu=*/true);
+            break;
+        case C3CpuExpertKind::GGML_Q2_0:
+        case C3CpuExpertKind::GGML_Q2_0_M:
+            quant::c3_ggml_q2_0_gemv_rows(base, xj, d_model_, take, dst, /*apply_squ_relu=*/true);
+            break;
+        case C3CpuExpertKind::GGML_IQ4_NL:
+            quant::c3_ggml_iq4_nl_gemv_rows(base, xj, d_model_, take, dst, /*apply_squ_relu=*/true);
+            break;
+        }
         r += take;
         n -= take;
     }
@@ -330,8 +369,21 @@ inline void C3CpuMoePool::run_pass2_chunk(int chunk) {
         const uint8_t* base = jobs_[job].expert + static_cast<size_t>(moe_inter_) * up_bytes_ +
                               static_cast<size_t>(row) * down_rb_;
         const float* src = h_.data() + static_cast<size_t>(job) * static_cast<size_t>(moe_inter_);
-        quant::c3_q4g32_gemv_rows_cpu(base, src, moe_inter_, take, jobs_[job].out + row,
-                               /*apply_squ_relu=*/false);
+        switch (kind_) {
+        case C3CpuExpertKind::Q4G32:
+            quant::c3_q4g32_gemv_rows_cpu(base, src, moe_inter_, take, jobs_[job].out + row,
+                                          /*apply_squ_relu=*/false);
+            break;
+        case C3CpuExpertKind::GGML_Q2_0:
+            quant::c3_ggml_q2_0_gemv_rows(base, src, moe_inter_, take, jobs_[job].out + row,
+                                          /*apply_squ_relu=*/false);
+            break;
+        case C3CpuExpertKind::GGML_Q2_0_M:
+        case C3CpuExpertKind::GGML_IQ4_NL:
+            quant::c3_ggml_iq4_nl_gemv_rows(base, src, moe_inter_, take, jobs_[job].out + row,
+                                            /*apply_squ_relu=*/false);
+            break;
+        }
         r += take;
         n -= take;
     }

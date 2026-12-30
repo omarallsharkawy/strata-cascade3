@@ -148,9 +148,11 @@
 #include "plan/c3_memory_plan.hpp"
 #include "loader/c3_safetensors.hpp"
 #include "loader/c3_parallel_read.hpp"  // the pack's parallel chunked pread reader
+#include "loader/c3_gguf.hpp"           // direct GGUF v2/v3 reader for nemotron_h_moe
 #include "quant/c3_q4g32.hpp"  // the .c3q container and its Q4G32 math (PackSource below, the dump mode's CPU road)
 #include "quant/c3_q8g32.hpp"   // the v2 trunk format (dtype 3): PackSource's dequant-at-load read
 #include "quant/c3_qg64a.hpp"  // the affine expert formats (dtypes 4/5): the same read road
+#include "quant/c3_ggml_quants.hpp"  // GGML Q2_0, IQ4_NL, Q8_0, Q4_0, Q5_0, F16 trunk/expert support
 #include "runtime/c3_forward.hpp"
 #include "mamba2/c3_mamba2_ref.hpp"
 #include "attn/c3_attn_ref.hpp"
@@ -183,6 +185,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <unordered_set>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -448,7 +451,7 @@ Args parse_args(int argc, char** argv) {
             std::exit(0);
         } else if (name == "--model-dir") {
             a.model_dir = value(name);
-        } else if (name == "--pack") {
+        } else if (name == "--pack" || name == "--gguf") {
             a.pack_path = value(name);
         } else if (name == "--ctx") {
             const long long v = int_value(name);
@@ -727,6 +730,57 @@ public:
         }
         file_size_ = static_cast<uint64_t>(end);
 #endif
+        if (file_size_ < 24) {
+            err = std::to_string(file_size_) + " bytes: smaller than a pack or GGUF header";
+            return false;
+        }
+        uint8_t magic4[4] = {};
+        if (!read_raw(0, magic4, 4, "reading the pack magic", err)) {
+            return false;
+        }
+        if (loader::c3_gguf_is_magic(magic4, 4)) {
+            loader::C3GgufFile gf;
+            const auto reader = [this](uint64_t off, void* dst, size_t n, std::string& e) {
+                return read_raw(off, static_cast<uint8_t*>(dst), n, "reading GGUF header", e);
+            };
+            if (!loader::c3_gguf_parse(file_size_, reader, gf, err)) return false;
+            entries_.reserve(gf.tensors.size());
+            auto map_dtype = [](uint32_t gt, uint8_t& out_dt) -> bool {
+                switch (gt) {
+                case quant::kGgmlTypeF32:    out_dt = quant::kC3Q4DtypeFP32;       return true;
+                case quant::kGgmlTypeF16:    out_dt = quant::kC3Q4DtypeF16;        return true;
+                case quant::kGgmlTypeBF16:   out_dt = quant::kC3Q4DtypeBF16;       return true;
+                case quant::kGgmlTypeQ4_0:   out_dt = quant::kC3Q4DtypeGgmlQ4_0;   return true;
+                case quant::kGgmlTypeQ5_0:   out_dt = quant::kC3Q4DtypeGgmlQ5_0;   return true;
+                case quant::kGgmlTypeQ8_0:   out_dt = quant::kC3Q4DtypeQ8G32;      return true;
+                case quant::kGgmlTypeIQ4_NL: out_dt = quant::kC3Q4DtypeGgmlIQ4_NL; return true;
+                case quant::kGgmlTypeQ2_0:   out_dt = quant::kC3Q4DtypeGgmlQ2_0;   return true;
+                default: return false;
+                }
+            };
+            for (const loader::C3GgufTensor& gt : gf.tensors) {
+                quant::C3Q4PackEntry e;
+                e.name = gt.hf_name;
+                e.rows = gt.rows;
+                e.cols = gt.cols;
+                e.data_offset = gt.data_offset;
+                e.data_bytes = gt.data_bytes;
+                if (!map_dtype(gt.ggml_type, e.dtype)) {
+                    err = "GGUF tensor '" + gt.gguf_name + "': unsupported type " +
+                          std::to_string(gt.ggml_type);
+                    return false;
+                }
+                if (gt.is_ssm_a_neg_exp) ssm_a_neg_exp_.insert(e.name);
+                if (!by_name_.emplace(e.name, entries_.size()).second) {
+                    err = "GGUF tensor '" + e.name + "' mapped twice";
+                    return false;
+                }
+                entries_.push_back(std::move(e));
+            }
+            is_gguf_ = true;
+            path_ = path;
+            return true;
+        }
         if (file_size_ < quant::kC3Q4HeaderBytes + quant::kC3Q4EntryBytes) {
             err = std::to_string(file_size_) + " bytes: smaller than a header and one entry";
             return false;
@@ -785,6 +839,7 @@ public:
     }
 
     const std::string& path() const { return path_; }
+    bool is_gguf() const { return is_gguf_; }
     size_t n_tensors() const { return entries_.size(); }
     // True when a Q4G32 trunk tensor dequantized at load (the serve line reports it).
     bool trunk_dequant() const { return trunk_dequant_; }
@@ -802,6 +857,11 @@ public:
         case quant::kC3Q4DtypeQ8G32: return "Q8G32";
         case quant::kC3Q4DtypeQ3G64A: return "Q3G64A";
         case quant::kC3Q4DtypeQ2G64A: return "Q2G64A";
+        case quant::kC3Q4DtypeF16: return "F16";
+        case quant::kC3Q4DtypeGgmlQ4_0: return "Q4_0";
+        case quant::kC3Q4DtypeGgmlQ5_0: return "Q5_0";
+        case quant::kC3Q4DtypeGgmlIQ4_NL: return "IQ4_NL";
+        case quant::kC3Q4DtypeGgmlQ2_0: return "Q2_0";
         default: return "unknown";
         }
     }
@@ -822,11 +882,33 @@ public:
             out_bytes = static_cast<uint64_t>(e->data_bytes / 4) * 2u;
             return true;
         }
-        if (e->dtype == quant::kC3Q4DtypeQ8G32) {
-            err = "'" + name +
-                  "' is Q8G32; this build's CUDA trunk upload reads BF16, FP32 and Q4G32 (the "
-                  "CUDA Q8G32 loader is the next ticket)";
-            return false;
+        if (e->dtype == quant::kC3Q4DtypeF16) {
+            out_bytes = e->data_bytes;
+            return true;
+        }
+        if (e->dtype == quant::kC3Q4DtypeQ8G32 || e->dtype == quant::kC3Q4DtypeGgmlQ4_0 ||
+            e->dtype == quant::kC3Q4DtypeGgmlQ5_0 || e->dtype == quant::kC3Q4DtypeGgmlIQ4_NL ||
+            e->dtype == quant::kC3Q4DtypeGgmlQ2_0) {
+            if (!is_gguf_ && e->dtype == quant::kC3Q4DtypeQ8G32) {
+                err = "'" + name +
+                      "' is Q8G32; this build's CUDA trunk upload reads BF16, FP32 and Q4G32 (the "
+                      "CUDA Q8G32 loader is the next ticket)";
+                return false;
+            }
+            const int cols = static_cast<int>(e->cols);
+            const uint32_t gt =
+                e->dtype == quant::kC3Q4DtypeQ8G32 ? quant::kGgmlTypeQ8_0
+                : e->dtype == quant::kC3Q4DtypeGgmlQ4_0 ? quant::kGgmlTypeQ4_0
+                : e->dtype == quant::kC3Q4DtypeGgmlQ5_0 ? quant::kGgmlTypeQ5_0
+                : e->dtype == quant::kC3Q4DtypeGgmlIQ4_NL ? quant::kGgmlTypeIQ4_NL
+                                                          : quant::kGgmlTypeQ2_0;
+            const size_t row_b = quant::c3_ggml_type_row_bytes(gt, cols);
+            if (e->rows == 0 || row_b == 0 || e->data_bytes != static_cast<uint64_t>(e->rows) * row_b) {
+                err = "'" + name + "': GGML " + dtype_name(e->dtype) + " size mismatch";
+                return false;
+            }
+            out_bytes = static_cast<uint64_t>(e->rows) * static_cast<uint64_t>(cols) * 2u;
+            return true;
         }
         if (e->dtype == quant::kC3Q4DtypeQ3G64A || e->dtype == quant::kC3Q4DtypeQ2G64A) {
             err = "'" + name + "' is " + dtype_name(e->dtype) +
@@ -901,6 +983,12 @@ public:
             out_bytes = numel * 4u;
             return true;
         }
+        if (e->dtype == quant::kC3Q4DtypeF16 || e->dtype == quant::kC3Q4DtypeGgmlQ4_0 ||
+            e->dtype == quant::kC3Q4DtypeGgmlQ5_0 || e->dtype == quant::kC3Q4DtypeGgmlIQ4_NL ||
+            e->dtype == quant::kC3Q4DtypeGgmlQ2_0) {
+            out_bytes = numel * 4u;
+            return true;
+        }
         const int cols = static_cast<int>(e->cols);
         const size_t row_b = quant::c3_q4g32_row_bytes(cols);
         if (e->rows == 0 || row_b == 0 ||
@@ -944,13 +1032,40 @@ public:
             }
             return true;
         }
-        if (e.dtype == quant::kC3Q4DtypeQ8G32) {
-            // Unreachable through the plan (bf16_plan refuses Q8G32); kept loud in case a
-            // future caller reaches here without the plan's gates.
-            err = "'" + name +
-                  "' is Q8G32; the BF16 trunk upload does not read it (the CUDA Q8G32 loader "
-                  "is the next ticket)";
-            return false;
+        if (e.dtype == quant::kC3Q4DtypeF16 || e.dtype == quant::kC3Q4DtypeQ8G32 ||
+            e.dtype == quant::kC3Q4DtypeGgmlQ4_0 || e.dtype == quant::kC3Q4DtypeGgmlQ5_0 ||
+            e.dtype == quant::kC3Q4DtypeGgmlIQ4_NL || e.dtype == quant::kC3Q4DtypeGgmlQ2_0) {
+            if (!is_gguf_ && e.dtype == quant::kC3Q4DtypeQ8G32) {
+                err = "'" + name +
+                      "' is Q8G32; the BF16 trunk upload does not read it (the CUDA Q8G32 loader "
+                      "is the next ticket)";
+                return false;
+            }
+            const int cols = static_cast<int>(e.cols);
+            const uint32_t gt =
+                e.dtype == quant::kC3Q4DtypeF16 ? quant::kGgmlTypeF16
+                : e.dtype == quant::kC3Q4DtypeQ8G32 ? quant::kGgmlTypeQ8_0
+                : e.dtype == quant::kC3Q4DtypeGgmlQ4_0 ? quant::kGgmlTypeQ4_0
+                : e.dtype == quant::kC3Q4DtypeGgmlQ5_0 ? quant::kGgmlTypeQ5_0
+                : e.dtype == quant::kC3Q4DtypeGgmlIQ4_NL ? quant::kGgmlTypeIQ4_NL
+                                                         : quant::kGgmlTypeQ2_0;
+            const size_t row_b = quant::c3_ggml_type_row_bytes(gt, cols);
+            std::vector<uint8_t> raw;
+            if (!bytes(name, raw, err)) return false;
+            out.resize(static_cast<size_t>(e.rows) * static_cast<size_t>(cols) * 2u);
+            std::vector<float> row(static_cast<size_t>(cols));
+            for (uint32_t r = 0; r < e.rows; ++r) {
+                quant::c3_ggml_dequant_row(gt, raw.data() + static_cast<size_t>(r) * row_b, cols,
+                                           row.data());
+                uint8_t* dst = out.data() + static_cast<size_t>(r) * static_cast<size_t>(cols) * 2u;
+                for (int c = 0; c < cols; ++c) {
+                    const uint16_t h = c3_f32_to_bf16_rne(row[static_cast<size_t>(c)]);
+                    dst[c * 2] = static_cast<uint8_t>(h & 0xffu);
+                    dst[c * 2 + 1] = static_cast<uint8_t>(h >> 8);
+                }
+            }
+            trunk_dequant_ = true;
+            return true;
         }
         if (e.dtype == quant::kC3Q4DtypeQ3G64A || e.dtype == quant::kC3Q4DtypeQ2G64A) {
             // Unreachable through the plan (bf16_plan refuses the affine formats); kept loud.
@@ -1002,6 +1117,37 @@ public:
             if (!bytes(name, raw, err)) return false;
             out.resize(static_cast<size_t>(numel));
             std::memcpy(out.data(), raw.data(), raw.size());
+            if (ssm_a_neg_exp_.count(name) != 0) {
+                // GGUF blk.N.ssm_a stores A = -exp(A_log); recover A_log = log(-A).
+                for (float& v : out) {
+                    if (!(v < 0.0f) || !std::isfinite(v)) {
+                        err = "'" + name + "': expected negative finite ssm_a values in GGUF";
+                        return false;
+                    }
+                    v = std::log(-v);
+                }
+            }
+            return true;
+        }
+        if (e.dtype == quant::kC3Q4DtypeF16 || e.dtype == quant::kC3Q4DtypeGgmlQ4_0 ||
+            e.dtype == quant::kC3Q4DtypeGgmlQ5_0 || e.dtype == quant::kC3Q4DtypeGgmlIQ4_NL ||
+            e.dtype == quant::kC3Q4DtypeGgmlQ2_0) {
+            const int cols = static_cast<int>(e.cols);
+            const uint32_t gt =
+                e.dtype == quant::kC3Q4DtypeF16 ? quant::kGgmlTypeF16
+                : e.dtype == quant::kC3Q4DtypeGgmlQ4_0 ? quant::kGgmlTypeQ4_0
+                : e.dtype == quant::kC3Q4DtypeGgmlQ5_0 ? quant::kGgmlTypeQ5_0
+                : e.dtype == quant::kC3Q4DtypeGgmlIQ4_NL ? quant::kGgmlTypeIQ4_NL
+                                                         : quant::kGgmlTypeQ2_0;
+            const size_t row_b = quant::c3_ggml_type_row_bytes(gt, cols);
+            std::vector<uint8_t> raw;
+            if (!bytes(name, raw, err)) return false;
+            out.resize(static_cast<size_t>(numel));
+            for (uint32_t r = 0; r < e.rows; ++r) {
+                quant::c3_ggml_dequant_row(gt, raw.data() + static_cast<size_t>(r) * row_b, cols,
+                                           out.data() + static_cast<size_t>(r) * static_cast<size_t>(cols));
+            }
+            trunk_dequant_ = true;
             return true;
         }
         if (e.dtype == quant::kC3Q4DtypeBF16) {
@@ -1176,6 +1322,8 @@ private:
     uint64_t file_size_ = 0;
     std::vector<quant::C3Q4PackEntry> entries_;
     std::unordered_map<std::string, size_t> by_name_;
+    std::unordered_set<std::string> ssm_a_neg_exp_;
+    bool is_gguf_ = false;
     bool trunk_dequant_ = false;
 };
 
@@ -3806,10 +3954,38 @@ private:
     bool validate_experts_pack(std::string& err) {
         const uint64_t dd = static_cast<uint64_t>(cfg_.hidden_size);
         const uint64_t ii = static_cast<uint64_t>(cfg_.moe_intermediate);
+        // Auto-detect routed expert storage dtype from the first MoE block's expert 0.
+        uint8_t want_up_dt = quant::kC3Q4DtypeQ4G32;
+        uint8_t want_down_dt = quant::kC3Q4DtypeQ4G32;
+        for (int b = 0; b < cfg_.num_blocks(); ++b) {
+            if (cfg_.blocks[static_cast<size_t>(b)].kind != BlockKind::MOE) continue;
+            const std::string ex0 = tensor_name(b, ".mixer.experts.0");
+            const quant::C3Q4PackEntry* u0 = pack_.find(ex0 + ".up_proj.weight");
+            const quant::C3Q4PackEntry* d0 = pack_.find(ex0 + ".down_proj.weight");
+            if (u0 && d0) {
+                if (u0->dtype == quant::kC3Q4DtypeQ4G32 && d0->dtype == quant::kC3Q4DtypeQ4G32) {
+                    expert_dtype_ = gpu::C3GpuExpertDtype::Q4G32;
+                } else if (u0->dtype == quant::kC3Q4DtypeGgmlQ2_0 && d0->dtype == quant::kC3Q4DtypeGgmlQ2_0) {
+                    expert_dtype_ = gpu::C3GpuExpertDtype::GGML_Q2_0;
+                } else if (u0->dtype == quant::kC3Q4DtypeGgmlQ2_0 && d0->dtype == quant::kC3Q4DtypeGgmlIQ4_NL) {
+                    expert_dtype_ = gpu::C3GpuExpertDtype::GGML_Q2_0_M;
+                } else if (u0->dtype == quant::kC3Q4DtypeGgmlIQ4_NL && d0->dtype == quant::kC3Q4DtypeGgmlIQ4_NL) {
+                    expert_dtype_ = gpu::C3GpuExpertDtype::GGML_IQ4_NL;
+                } else {
+                    err = "unsupported routed expert dtype pair: up=" +
+                          std::string(PackSource::dtype_name(u0->dtype)) + ", down=" +
+                          std::string(PackSource::dtype_name(d0->dtype));
+                    return false;
+                }
+                want_up_dt = u0->dtype;
+                want_down_dt = d0->dtype;
+            }
+            break;
+        }
         const uint64_t up_want =
-            quant::c3_q4g32_expert_up_bytes(cfg_.hidden_size, cfg_.moe_intermediate);
-        const uint64_t down_want = static_cast<uint64_t>(cfg_.hidden_size) *
-                                   quant::c3_q4g32_row_bytes(cfg_.moe_intermediate);
+            gpu::c3_gpu_routed_expert_up_bytes_of(expert_dtype_, cfg_.hidden_size, cfg_.moe_intermediate);
+        const uint64_t down_want =
+            gpu::c3_gpu_routed_expert_down_bytes_of(expert_dtype_, cfg_.hidden_size, cfg_.moe_intermediate);
         for (int b = 0; b < cfg_.num_blocks(); ++b) {
             const BlockSpec& blk = cfg_.blocks[static_cast<size_t>(b)];
             if (blk.kind != BlockKind::MOE) continue;
@@ -3821,10 +3997,9 @@ private:
                     err = "'" + up_name + "': no tensor in the pack";
                     return false;
                 }
-                if (up->dtype != quant::kC3Q4DtypeQ4G32) {
+                if (up->dtype != want_up_dt) {
                     err = "'" + up_name + "' is " + PackSource::dtype_name(up->dtype) +
-                          "; the routed experts are Q4G32 in a .c3q pack (no affine kernel in "
-                          "this build)";
+                          "; expected " + PackSource::dtype_name(want_up_dt);
                     return false;
                 }
                 if (up->rows != ii || up->cols != dd) {
@@ -3835,7 +4010,7 @@ private:
                 }
                 if (up->data_bytes != up_want) {
                     err = "'" + up_name + "' is " + std::to_string(up->data_bytes) +
-                          " bytes; the Q4G32 shape needs " + std::to_string(up_want);
+                          " bytes; expected " + std::to_string(up_want);
                     return false;
                 }
                 const std::string down_name = ex + ".down_proj.weight";
@@ -3844,10 +4019,9 @@ private:
                     err = "'" + down_name + "': no tensor in the pack";
                     return false;
                 }
-                if (down->dtype != quant::kC3Q4DtypeQ4G32) {
+                if (down->dtype != want_down_dt) {
                     err = "'" + down_name + "' is " + PackSource::dtype_name(down->dtype) +
-                          "; the routed experts are Q4G32 in a .c3q pack (no affine kernel in "
-                          "this build)";
+                          "; expected " + PackSource::dtype_name(want_down_dt);
                     return false;
                 }
                 if (down->rows != dd || down->cols != ii) {
@@ -4180,9 +4354,9 @@ private:
     // (the read_into gate, table-only).  false with the usual one-line reasons.
     bool expert_segments(std::vector<loader::C3ReadSegment>& segs, std::string& err) {
         const uint64_t expert_bytes =
-            gpu::c3_gpu_routed_expert_bytes_q4g32(cfg_.hidden_size, cfg_.moe_intermediate);
+            gpu::c3_gpu_routed_expert_bytes_of(expert_dtype_, cfg_.hidden_size, cfg_.moe_intermediate);
         const uint64_t up_bytes =
-            quant::c3_q4g32_expert_up_bytes(cfg_.hidden_size, cfg_.moe_intermediate);
+            gpu::c3_gpu_routed_expert_up_bytes_of(expert_dtype_, cfg_.hidden_size, cfg_.moe_intermediate);
         if (gpu::bridge::c3_gpu_bridge_expert_bytes(eng_) != static_cast<size_t>(expert_bytes)) {
             err = "the pinned expert store: one expert is " +
                   std::to_string(gpu::bridge::c3_gpu_bridge_expert_bytes(eng_)) +
@@ -4482,9 +4656,9 @@ private:
     // straight from the file into the pinned store.
     bool fill_pinned_experts_pack(std::string& err) {
         const uint64_t expert_bytes =
-            gpu::c3_gpu_routed_expert_bytes_q4g32(cfg_.hidden_size, cfg_.moe_intermediate);
+            gpu::c3_gpu_routed_expert_bytes_of(expert_dtype_, cfg_.hidden_size, cfg_.moe_intermediate);
         const uint64_t up_bytes =
-            quant::c3_q4g32_expert_up_bytes(cfg_.hidden_size, cfg_.moe_intermediate);
+            gpu::c3_gpu_routed_expert_up_bytes_of(expert_dtype_, cfg_.hidden_size, cfg_.moe_intermediate);
         if (gpu::bridge::c3_gpu_bridge_expert_bytes(eng_) != static_cast<size_t>(expert_bytes)) {
             err = "the pinned expert store: one expert is " +
                   std::to_string(gpu::bridge::c3_gpu_bridge_expert_bytes(eng_)) +

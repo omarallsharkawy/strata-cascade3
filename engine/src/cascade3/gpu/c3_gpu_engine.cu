@@ -83,6 +83,8 @@
 #include "../moe/c3_moe_cuda.cuh"
 #define C3_Q4G32_CUDA_IMPLEMENTATION
 #include "../quant/c3_q4g32_cuda.cuh"
+#define C3_GGML_QUANTS_CUDA_IMPLEMENTATION
+#include "../quant/c3_ggml_quants_cuda.cuh"
 
 #include "c3_gpu_engine.hpp"
 #include "../c3_host_snap_cache.hpp"  // the KV host buffer's chunk order (the layout contract)
@@ -2151,13 +2153,8 @@ cudaError_t C3GpuEngine::init(const C3GpuConfig& cfg, int resident_expert_slots,
     total_experts_ = n_moe_ * kExpertsPerBlock();
     expert_bytes_ = c3_gpu_routed_expert_bytes_of(cfg_.expert_dtype, C3AttnDims::kDModel,
                                                   C3MoeDims::kMoeIntermediate);
-    // One slot's up matrix in bytes; the down matrix starts here in the slot (BF16:
-    // moe_intermediate * d_model * 2, Q4G32: the packed up rows).
-    expert_up_bytes_ = cfg_.expert_dtype == C3GpuExpertDtype::Q4G32
-                           ? static_cast<size_t>(quant::c3_q4g32_expert_up_bytes(
-                                 C3AttnDims::kDModel, C3MoeDims::kMoeIntermediate))
-                           : static_cast<size_t>(C3AttnDims::kDModel) *
-                                 static_cast<size_t>(C3MoeDims::kMoeIntermediate) * 2u;
+    expert_up_bytes_ = c3_gpu_routed_expert_up_bytes_of(cfg_.expert_dtype, C3AttnDims::kDModel,
+                                                        C3MoeDims::kMoeIntermediate);
     resident_slots_ = resident_expert_slots;
     const int argmax_grid = (kC3GpuVocab + 255) / 256;
     argmax_blocks_ = argmax_grid < kC3GpuMaxArgmaxBlocks ? argmax_grid : kC3GpuMaxArgmaxBlocks;
@@ -2294,7 +2291,7 @@ cudaError_t C3GpuEngine::init(const C3GpuConfig& cfg, int resident_expert_slots,
         if (total_experts_ > 0) {
             C3_GPU_CUDA_CHECK(alloc_dev_((void**)&d_prefill_scratch_[0], expert_bytes_));
             C3_GPU_CUDA_CHECK(alloc_dev_((void**)&d_prefill_scratch_[1], expert_bytes_));
-            if (cfg_.expert_dtype == C3GpuExpertDtype::Q4G32) {
+            if (c3_gpu_expert_is_quant(cfg_.expert_dtype)) {
                 C3_GPU_CUDA_CHECK(alloc_dev_((void**)&d_moe_dequant_up_,
                                              (size_t)E::kMoeIntermediate * d_model * 2u));
                 C3_GPU_CUDA_CHECK(alloc_dev_((void**)&d_moe_dequant_down_,
@@ -3340,19 +3337,40 @@ cudaError_t C3GpuEngine::run_expert_section_(int slot, int moe_idx, cudaStream_t
     // One expert's up/relu2/down chain, into its own combine row (the original k -
     // reordering the runs below changes no bits, only when each row is written).
     auto run_expert_k = [&](const uint8_t* slot_base, int k) -> cudaError_t {
-        if (cfg_.expert_dtype == C3GpuExpertDtype::Q4G32) {
-            // The pack's Q4G32 bytes run through the warp-per-row quant GEMV: the
-            // packed rows are the only weight traffic (no dequant scratch, no cuBLAS),
-            // and the FP32 vectors go straight in - no BF16 staging for the routed
-            // path.  The slot splits at the up matrix's bytes, the same up-then-down
-            // order the pinned store holds.
-            C3_GPU_CUDA_CHECK(quant::c3_q4g32_cuda_gemv(slot_base, d_x_norm_, d_moe_h_, d_model,
-                                                        E::kMoeIntermediate, stream));
-            C3_GPU_CUDA_CHECK(c3_moe_cuda_squ_relu(d_moe_h_, E::kMoeIntermediate, stream));
-            C3_GPU_CUDA_CHECK(quant::c3_q4g32_cuda_gemv(
-                slot_base + expert_up_bytes_, d_moe_h_,
-                d_moe_obuf_ + (size_t)k * (size_t)d_model, E::kMoeIntermediate, d_model,
-                stream));
+        if (c3_gpu_expert_is_quant(cfg_.expert_dtype)) {
+            const uint8_t* down_base = slot_base + expert_up_bytes_;
+            float* out_row = d_moe_obuf_ + (size_t)k * (size_t)d_model;
+            switch (cfg_.expert_dtype) {
+            case C3GpuExpertDtype::Q4G32:
+                C3_GPU_CUDA_CHECK(quant::c3_q4g32_cuda_gemv(slot_base, d_x_norm_, d_moe_h_, d_model,
+                                                            E::kMoeIntermediate, stream));
+                C3_GPU_CUDA_CHECK(c3_moe_cuda_squ_relu(d_moe_h_, E::kMoeIntermediate, stream));
+                C3_GPU_CUDA_CHECK(quant::c3_q4g32_cuda_gemv(down_base, d_moe_h_, out_row,
+                                                            E::kMoeIntermediate, d_model, stream));
+                break;
+            case C3GpuExpertDtype::GGML_Q2_0:
+                C3_GPU_CUDA_CHECK(quant::c3_ggml_q2_0_cuda_gemv(slot_base, d_x_norm_, d_moe_h_, d_model,
+                                                                E::kMoeIntermediate, stream));
+                C3_GPU_CUDA_CHECK(c3_moe_cuda_squ_relu(d_moe_h_, E::kMoeIntermediate, stream));
+                C3_GPU_CUDA_CHECK(quant::c3_ggml_q2_0_cuda_gemv(down_base, d_moe_h_, out_row,
+                                                                E::kMoeIntermediate, d_model, stream));
+                break;
+            case C3GpuExpertDtype::GGML_Q2_0_M:
+                C3_GPU_CUDA_CHECK(quant::c3_ggml_q2_0_cuda_gemv(slot_base, d_x_norm_, d_moe_h_, d_model,
+                                                                E::kMoeIntermediate, stream));
+                C3_GPU_CUDA_CHECK(c3_moe_cuda_squ_relu(d_moe_h_, E::kMoeIntermediate, stream));
+                C3_GPU_CUDA_CHECK(quant::c3_ggml_iq4_nl_cuda_gemv(down_base, d_moe_h_, out_row,
+                                                                  E::kMoeIntermediate, d_model, stream));
+                break;
+            case C3GpuExpertDtype::GGML_IQ4_NL:
+                C3_GPU_CUDA_CHECK(quant::c3_ggml_iq4_nl_cuda_gemv(slot_base, d_x_norm_, d_moe_h_, d_model,
+                                                                  E::kMoeIntermediate, stream));
+                C3_GPU_CUDA_CHECK(c3_moe_cuda_squ_relu(d_moe_h_, E::kMoeIntermediate, stream));
+                C3_GPU_CUDA_CHECK(quant::c3_ggml_iq4_nl_cuda_gemv(down_base, d_moe_h_, out_row,
+                                                                  E::kMoeIntermediate, d_model, stream));
+                break;
+            default: break;
+            }
         } else {
             const __nv_bfloat16* up = reinterpret_cast<const __nv_bfloat16*>(slot_base);
             const __nv_bfloat16* down = reinterpret_cast<const __nv_bfloat16*>(
@@ -3451,9 +3469,14 @@ cudaError_t C3GpuEngine::run_expert_section_(int slot, int moe_idx, cudaStream_t
         // pinned store while the main thread builds the stream below, and wait()
         // only runs at the block's end, after all of it.
         if (n_cpu > 0) {
+            const C3CpuExpertKind cpu_kind =
+                cfg_.expert_dtype == C3GpuExpertDtype::GGML_Q2_0     ? C3CpuExpertKind::GGML_Q2_0
+                : cfg_.expert_dtype == C3GpuExpertDtype::GGML_Q2_0_M ? C3CpuExpertKind::GGML_Q2_0_M
+                : cfg_.expert_dtype == C3GpuExpertDtype::GGML_IQ4_NL ? C3CpuExpertKind::GGML_IQ4_NL
+                                                                     : C3CpuExpertKind::Q4G32;
+            const size_t up_row_bytes = expert_up_bytes_ / static_cast<size_t>(E::kMoeIntermediate);
             cpu_pool_.start_async(cpu_jobs, n_cpu, h_x_norm_, d_model,
-                                  E::kMoeIntermediate,
-                                  quant::c3_q4g32_row_bytes(d_model));
+                                  E::kMoeIntermediate, up_row_bytes, cpu_kind);
             cpu_miss_join.pool = &cpu_pool_;
             cpu_miss_join.armed = true;  // every early return from here joins the workers
         }
@@ -3501,7 +3524,7 @@ cudaError_t C3GpuEngine::run_expert_section_(int slot, int moe_idx, cudaStream_t
         int n_hits = 0;
         for (int k = 0; k < E::kTopK; ++k)
             if (hit_slot[k] >= 0) hit_k[n_hits++] = k;
-        if (cfg_.expert_dtype == C3GpuExpertDtype::Q4G32 && n_hits > 0) {
+        if (c3_gpu_expert_is_quant(cfg_.expert_dtype) && n_hits > 0) {
             quant::C3Q4BatchedPtrs up_ptrs{};     // the tail past n_hits is never read
             quant::C3Q4BatchedPtrs down_ptrs{};
             for (int h = 0; h < n_hits; ++h) {
@@ -3512,12 +3535,41 @@ cudaError_t C3GpuEngine::run_expert_section_(int slot, int moe_idx, cudaStream_t
                 down_ptrs.ptr[h] = slot_base + expert_up_bytes_;
                 down_ptrs.row_idx[h] = hit_k[h];  // the original combine row
             }
-            C3_GPU_CUDA_CHECK(quant::c3_q4g32_cuda_gemv_batched(
-                up_ptrs, d_x_norm_, 0, d_moe_h_chunk_, (size_t)E::kMoeIntermediate,
-                d_model, E::kMoeIntermediate, n_hits, true, stream));
-            C3_GPU_CUDA_CHECK(quant::c3_q4g32_cuda_gemv_batched(
-                down_ptrs, d_moe_h_chunk_, (size_t)E::kMoeIntermediate, d_moe_obuf_,
-                (size_t)d_model, E::kMoeIntermediate, d_model, n_hits, false, stream));
+            switch (cfg_.expert_dtype) {
+            case C3GpuExpertDtype::Q4G32:
+                C3_GPU_CUDA_CHECK(quant::c3_q4g32_cuda_gemv_batched(
+                    up_ptrs, d_x_norm_, 0, d_moe_h_chunk_, (size_t)E::kMoeIntermediate,
+                    d_model, E::kMoeIntermediate, n_hits, true, stream));
+                C3_GPU_CUDA_CHECK(quant::c3_q4g32_cuda_gemv_batched(
+                    down_ptrs, d_moe_h_chunk_, (size_t)E::kMoeIntermediate, d_moe_obuf_,
+                    (size_t)d_model, E::kMoeIntermediate, d_model, n_hits, false, stream));
+                break;
+            case C3GpuExpertDtype::GGML_Q2_0:
+                C3_GPU_CUDA_CHECK(quant::c3_ggml_q2_0_cuda_gemv_batched(
+                    up_ptrs, d_x_norm_, 0, d_moe_h_chunk_, (size_t)E::kMoeIntermediate,
+                    d_model, E::kMoeIntermediate, n_hits, true, stream));
+                C3_GPU_CUDA_CHECK(quant::c3_ggml_q2_0_cuda_gemv_batched(
+                    down_ptrs, d_moe_h_chunk_, (size_t)E::kMoeIntermediate, d_moe_obuf_,
+                    (size_t)d_model, E::kMoeIntermediate, d_model, n_hits, false, stream));
+                break;
+            case C3GpuExpertDtype::GGML_Q2_0_M:
+                C3_GPU_CUDA_CHECK(quant::c3_ggml_q2_0_cuda_gemv_batched(
+                    up_ptrs, d_x_norm_, 0, d_moe_h_chunk_, (size_t)E::kMoeIntermediate,
+                    d_model, E::kMoeIntermediate, n_hits, true, stream));
+                C3_GPU_CUDA_CHECK(quant::c3_ggml_iq4_nl_cuda_gemv_batched(
+                    down_ptrs, d_moe_h_chunk_, (size_t)E::kMoeIntermediate, d_moe_obuf_,
+                    (size_t)d_model, E::kMoeIntermediate, d_model, n_hits, false, stream));
+                break;
+            case C3GpuExpertDtype::GGML_IQ4_NL:
+                C3_GPU_CUDA_CHECK(quant::c3_ggml_iq4_nl_cuda_gemv_batched(
+                    up_ptrs, d_x_norm_, 0, d_moe_h_chunk_, (size_t)E::kMoeIntermediate,
+                    d_model, E::kMoeIntermediate, n_hits, true, stream));
+                C3_GPU_CUDA_CHECK(quant::c3_ggml_iq4_nl_cuda_gemv_batched(
+                    down_ptrs, d_moe_h_chunk_, (size_t)E::kMoeIntermediate, d_moe_obuf_,
+                    (size_t)d_model, E::kMoeIntermediate, d_model, n_hits, false, stream));
+                break;
+            default: break;
+            }
         } else {
             for (int h = 0; h < n_hits; ++h)
                 C3_GPU_CUDA_CHECK(run_expert_k(
@@ -4469,13 +4521,36 @@ cudaError_t C3GpuEngine::prefill_chunk(int slot, const int* tokens, int n_tokens
 
             auto run_expert_group = [&](const uint8_t* weight_base, int g0, int n_g,
                                         cudaEvent_t src_free_ev) -> cudaError_t {
-                if (cfg_.expert_dtype == C3GpuExpertDtype::Q4G32) {
+                if (c3_gpu_expert_is_quant(cfg_.expert_dtype)) {
+                    const uint8_t* down_base = weight_base + expert_up_bytes_;
                     if (n_g >= 2) {
-                        C3_GPU_CUDA_CHECK(quant::c3_q4g32_cuda_dequant_bf16(
-                            weight_base, d_moe_dequant_up_, d_model, E::kMoeIntermediate, stream));
-                        C3_GPU_CUDA_CHECK(quant::c3_q4g32_cuda_dequant_bf16(
-                            weight_base + expert_up_bytes_, d_moe_dequant_down_,
-                            E::kMoeIntermediate, d_model, stream));
+                        switch (cfg_.expert_dtype) {
+                        case C3GpuExpertDtype::Q4G32:
+                            C3_GPU_CUDA_CHECK(quant::c3_q4g32_cuda_dequant_bf16(
+                                weight_base, d_moe_dequant_up_, d_model, E::kMoeIntermediate, stream));
+                            C3_GPU_CUDA_CHECK(quant::c3_q4g32_cuda_dequant_bf16(
+                                down_base, d_moe_dequant_down_, E::kMoeIntermediate, d_model, stream));
+                            break;
+                        case C3GpuExpertDtype::GGML_Q2_0:
+                            C3_GPU_CUDA_CHECK(quant::c3_ggml_q2_0_cuda_dequant_bf16(
+                                weight_base, d_moe_dequant_up_, d_model, E::kMoeIntermediate, stream));
+                            C3_GPU_CUDA_CHECK(quant::c3_ggml_q2_0_cuda_dequant_bf16(
+                                down_base, d_moe_dequant_down_, E::kMoeIntermediate, d_model, stream));
+                            break;
+                        case C3GpuExpertDtype::GGML_Q2_0_M:
+                            C3_GPU_CUDA_CHECK(quant::c3_ggml_q2_0_cuda_dequant_bf16(
+                                weight_base, d_moe_dequant_up_, d_model, E::kMoeIntermediate, stream));
+                            C3_GPU_CUDA_CHECK(quant::c3_ggml_iq4_nl_cuda_dequant_bf16(
+                                down_base, d_moe_dequant_down_, E::kMoeIntermediate, d_model, stream));
+                            break;
+                        case C3GpuExpertDtype::GGML_IQ4_NL:
+                            C3_GPU_CUDA_CHECK(quant::c3_ggml_iq4_nl_cuda_dequant_bf16(
+                                weight_base, d_moe_dequant_up_, d_model, E::kMoeIntermediate, stream));
+                            C3_GPU_CUDA_CHECK(quant::c3_ggml_iq4_nl_cuda_dequant_bf16(
+                                down_base, d_moe_dequant_down_, E::kMoeIntermediate, d_model, stream));
+                            break;
+                        default: break;
+                        }
                         // weight_base is no longer read after dequant: let h2d_stream_ reuse the
                         // scratch buffer immediately while Tensor Cores crunch the GEMMs.
                         if (src_free_ev != nullptr)
@@ -4498,15 +4573,43 @@ cudaError_t C3GpuEngine::prefill_chunk(int slot, const int* tokens, int n_tokens
                             E::kMoeIntermediate, n_g, stream)));
                     } else {
                         const int t = h_perm[g0] / E::kTopK;
-                        C3_GPU_CUDA_CHECK(quant::c3_q4g32_cuda_gemv(
-                            weight_base, d_x_norm_chunk_ + (size_t)t * (size_t)d_model,
-                            d_moe_h_chunk_, d_model, E::kMoeIntermediate, stream));
-                        C3_GPU_CUDA_CHECK(
-                            c3_moe_cuda_squ_relu(d_moe_h_chunk_, E::kMoeIntermediate, stream));
-                        C3_GPU_CUDA_CHECK(quant::c3_q4g32_cuda_gemv(
-                            weight_base + expert_up_bytes_, d_moe_h_chunk_,
-                            d_moe_obuf_chunk_ + (size_t)g0 * (size_t)d_model,
-                            E::kMoeIntermediate, d_model, stream));
+                        const float* xt = d_x_norm_chunk_ + (size_t)t * (size_t)d_model;
+                        float* out_g = d_moe_obuf_chunk_ + (size_t)g0 * (size_t)d_model;
+                        switch (cfg_.expert_dtype) {
+                        case C3GpuExpertDtype::Q4G32:
+                            C3_GPU_CUDA_CHECK(quant::c3_q4g32_cuda_gemv(
+                                weight_base, xt, d_moe_h_chunk_, d_model, E::kMoeIntermediate, stream));
+                            C3_GPU_CUDA_CHECK(
+                                c3_moe_cuda_squ_relu(d_moe_h_chunk_, E::kMoeIntermediate, stream));
+                            C3_GPU_CUDA_CHECK(quant::c3_q4g32_cuda_gemv(
+                                down_base, d_moe_h_chunk_, out_g, E::kMoeIntermediate, d_model, stream));
+                            break;
+                        case C3GpuExpertDtype::GGML_Q2_0:
+                            C3_GPU_CUDA_CHECK(quant::c3_ggml_q2_0_cuda_gemv(
+                                weight_base, xt, d_moe_h_chunk_, d_model, E::kMoeIntermediate, stream));
+                            C3_GPU_CUDA_CHECK(
+                                c3_moe_cuda_squ_relu(d_moe_h_chunk_, E::kMoeIntermediate, stream));
+                            C3_GPU_CUDA_CHECK(quant::c3_ggml_q2_0_cuda_gemv(
+                                down_base, d_moe_h_chunk_, out_g, E::kMoeIntermediate, d_model, stream));
+                            break;
+                        case C3GpuExpertDtype::GGML_Q2_0_M:
+                            C3_GPU_CUDA_CHECK(quant::c3_ggml_q2_0_cuda_gemv(
+                                weight_base, xt, d_moe_h_chunk_, d_model, E::kMoeIntermediate, stream));
+                            C3_GPU_CUDA_CHECK(
+                                c3_moe_cuda_squ_relu(d_moe_h_chunk_, E::kMoeIntermediate, stream));
+                            C3_GPU_CUDA_CHECK(quant::c3_ggml_iq4_nl_cuda_gemv(
+                                down_base, d_moe_h_chunk_, out_g, E::kMoeIntermediate, d_model, stream));
+                            break;
+                        case C3GpuExpertDtype::GGML_IQ4_NL:
+                            C3_GPU_CUDA_CHECK(quant::c3_ggml_iq4_nl_cuda_gemv(
+                                weight_base, xt, d_moe_h_chunk_, d_model, E::kMoeIntermediate, stream));
+                            C3_GPU_CUDA_CHECK(
+                                c3_moe_cuda_squ_relu(d_moe_h_chunk_, E::kMoeIntermediate, stream));
+                            C3_GPU_CUDA_CHECK(quant::c3_ggml_iq4_nl_cuda_gemv(
+                                down_base, d_moe_h_chunk_, out_g, E::kMoeIntermediate, d_model, stream));
+                            break;
+                        default: break;
+                        }
                         if (src_free_ev != nullptr)
                             C3_GPU_CUDA_CHECK(cudaEventRecord(src_free_ev, stream));
                     }
@@ -4619,9 +4722,15 @@ cudaError_t C3GpuEngine::prefill_chunk(int slot, const int* tokens, int n_tokens
                     job.x = h_cpu_prefill_xn_ + (size_t)c * (size_t)d_model;
                     jobs_scratch.push_back(job);
                 }
+                const C3CpuExpertKind cpu_kind =
+                    cfg_.expert_dtype == C3GpuExpertDtype::GGML_Q2_0     ? C3CpuExpertKind::GGML_Q2_0
+                    : cfg_.expert_dtype == C3GpuExpertDtype::GGML_Q2_0_M ? C3CpuExpertKind::GGML_Q2_0_M
+                    : cfg_.expert_dtype == C3GpuExpertDtype::GGML_IQ4_NL ? C3CpuExpertKind::GGML_IQ4_NL
+                                                                         : C3CpuExpertKind::Q4G32;
+                const size_t up_row_bytes = expert_up_bytes_ / static_cast<size_t>(E::kMoeIntermediate);
                 cpu_pool_.start_async(jobs_scratch.data(), (int)jobs_scratch.size(),
                                       h_cpu_prefill_xn_, d_model, E::kMoeIntermediate,
-                                      quant::c3_q4g32_row_bytes(d_model));
+                                      up_row_bytes, cpu_kind);
                 cpu_pool_.wait();
                 for (size_t c = 0; c < light_perm.size(); ++c) {
                     C3_GPU_CUDA_CHECK(cudaMemcpyAsync(
