@@ -107,15 +107,19 @@ jobs:
           # Bundle cuBLAS shared libs so the binary runs with zero local CUDA Toolkit installed
           for lib in libcublas.so.12 libcublasLt.so.12; do
             p=$(ldconfig -p | awk -v l="$lib" '$1 == l {print $NF; exit}')
-            if [ -n "$p" ] && [ -f "$p" ]; then
+            if [ -z "$p" ] || [ ! -f "$p" ]; then
+              p="/usr/local/cuda/lib64/$lib"
+            fi
+            if [ -f "$p" ]; then
               cp -L "$p" dist/strata-cascade3-sm89/"$lib"
             fi
           done
           patchelf --set-rpath '$ORIGIN' dist/strata-cascade3-sm89/strata-cascade3 || true
           ls -lh dist/strata-cascade3-sm89/
           ldd dist/strata-cascade3-sm89/strata-cascade3 || true
-          # Sanity check --plan-only works without GPU
-          ./dist/strata-cascade3-sm89/strata-cascade3 --plan-only --vram-mib 8192 --ctx 300000 || true
+          # Sanity check --version and --plan-only work without a GPU
+          ./dist/strata-cascade3-sm89/strata-cascade3 --version
+          ./dist/strata-cascade3-sm89/strata-cascade3 --plan-only --ctx 300000
       - name: Cache stats
         run: ccache -s | head -10
       - uses: actions/upload-artifact@v4

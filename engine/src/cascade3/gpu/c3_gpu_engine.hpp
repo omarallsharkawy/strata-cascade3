@@ -500,6 +500,16 @@ struct C3BlockCapture {
     int captured_points = 0;
 };
 
+// Trunk quantization bitmasks (quant_flags on each block struct; CPU-visible for c3_main.cpp).
+inline constexpr uint32_t kC3TrunkMambaInProjIQ4NL  = 1u << 0;
+inline constexpr uint32_t kC3TrunkMambaOutProjIQ4NL = 1u << 1;
+inline constexpr uint32_t kC3TrunkAttnWqIQ4NL       = 1u << 0;
+inline constexpr uint32_t kC3TrunkAttnWkIQ4NL       = 1u << 1;
+inline constexpr uint32_t kC3TrunkAttnWvIQ4NL       = 1u << 2;
+inline constexpr uint32_t kC3TrunkAttnWoIQ4NL       = 1u << 3;
+inline constexpr uint32_t kC3TrunkMoeShUpIQ4NL      = 1u << 0;
+inline constexpr uint32_t kC3TrunkMoeShDownIQ4NL    = 1u << 1;
+
 #if defined(__CUDACC__)
 
 // Error check: an erroring cuda call returns its code from the enclosing function.
@@ -524,16 +534,6 @@ inline cudaError_t c3_gpu_cublas_rc(cublasStatus_t st) {
 // read are FP32 (the kernels take float*).  The rows of in_proj: z [0, kDInner), xBC
 // [kDInner, kDInner + kXBC), dt [kDInner + kXBC, kInProjRows) - c3_mamba2_ref.hpp's
 // layout, BF16.
-// Trunk quantization bitmasks (quant_flags on each block struct).
-inline constexpr uint32_t kC3TrunkMambaInProjIQ4NL  = 1u << 0;
-inline constexpr uint32_t kC3TrunkMambaOutProjIQ4NL = 1u << 1;
-inline constexpr uint32_t kC3TrunkAttnWqIQ4NL       = 1u << 0;
-inline constexpr uint32_t kC3TrunkAttnWkIQ4NL       = 1u << 1;
-inline constexpr uint32_t kC3TrunkAttnWvIQ4NL       = 1u << 2;
-inline constexpr uint32_t kC3TrunkAttnWoIQ4NL       = 1u << 3;
-inline constexpr uint32_t kC3TrunkMoeShUpIQ4NL      = 1u << 0;
-inline constexpr uint32_t kC3TrunkMoeShDownIQ4NL    = 1u << 1;
-
 struct C3GpuMambaDeviceBlock {
     const __nv_bfloat16* in_proj = nullptr;   // [kInProjRows x d_model] (BF16 or IQ4_NL)
     const float* conv_weight = nullptr;       // [kXBC x kDConv]

@@ -5232,8 +5232,8 @@ cudaError_t C3GpuEngine::spec_draft(int slot, int pos, int anchor, int n_draft, 
             if (tok < 0 || tok >= kC3GpuVocab) return cudaErrorInvalidValue;
             if (!quant::c3_ggml_dequant_row(
                     weights_.embed_host_ggml_type,
-                    weights_.embed_host + (size_t)tok * rb,
-                    h_embed_chunk_ + (size_t)i * (size_t)d_model, d_model))
+                    weights_.embed_host + (size_t)tok * rb, d_model,
+                    h_embed_chunk_ + (size_t)i * (size_t)d_model))
                 return cudaErrorInvalidValue;
         }
         C3_GPU_CUDA_CHECK(cudaMemcpyAsync(dflash2_->dev_embed_buf(), h_embed_chunk_,
