@@ -81,6 +81,12 @@
 #include "c3_cpu_moe_pool.hpp"  // the CPU-miss MoE's worker pool (Part 1; Part 2 drives it)
 #endif
 
+#ifdef __CUDACC__
+namespace strata::cascade3::spec {
+class C3DFlash2Gpu;
+}  // namespace strata::cascade3::spec
+#endif
+
 namespace strata::cascade3::gpu {
 
 // The lm_head's rows and the embed table's (the config's vocab_size; the sibling dims
@@ -1128,6 +1134,32 @@ public:
     // reads it beside the decode cpu-miss state.
     int cpu_prefill_max_tokens() const { return cpu_prefill_max_tokens_; }
 
+    // Attaches zero-copy mmap expert pointers (low_ram_experts mode).
+    bool attach_mmap_experts(const uint8_t* const* up_ptrs, const uint8_t* const* down_ptrs,
+                             int count);
+
+    // ---- Phase 3: DFlash2 speculative decoding + fast device-side Mamba-2 rollback ----
+    bool spec_load_dflash2(const std::string& gguf_path, int causal_override, std::string& err);
+    void spec_reset_context();
+    bool spec_ready() const;
+    size_t spec_vram_bytes() const;
+    int spec_max_draft() const;
+    cudaError_t spec_draft(int slot, int pos, int anchor, int n_draft, int* out_draft,
+                           cudaStream_t stream);
+    // Verifies tokens[0..n_tokens-1] ([anchor, draft_0..draft_{K-1}], n_tokens <= 8):
+    //   - snapshots Mamba-2 state (47.6 MiB D2D) and records per-layer Mamba in_proj (7.6 MiB)
+    //   - captures target-layer hidden-state taps [21, 28, 35, 44, 50]
+    //   - greedy_only=true: writes exact argmax ids into out_argmax[0..n_tokens-1]
+    //   - greedy_only=false: copies full logits rows [n_tokens x vocab] into out_logits_host
+    cudaError_t spec_verify_chunk(int slot, const int* tokens, int n_tokens, bool greedy_only,
+                                  int* out_argmax, float* out_logits_host, cudaStream_t stream);
+    // Commits exact state at start_pos + keep_tokens (1 <= keep_tokens <= total_verified):
+    //   - if keep_tokens < total_verified: restores pre-verify Mamba-2 snapshot, replays ONLY
+    //     the 23 Mamba-2 conv+SSM kernels on keep_tokens (<0.6 ms), and sets kv_pos = start_pos + keep_tokens
+    //   - pushes keep_tokens accepted target-layer tap rows into DFlash2's KV ring.
+    cudaError_t spec_commit(int slot, int start_pos, int keep_tokens, int total_verified,
+                            cudaStream_t stream);
+
 private:
     static int kExpertsPerBlock() { return C3MoeDims::kNExperts; }
 
@@ -1173,11 +1205,6 @@ private:
     // first use; any failure falls back to the direct road for good (graphs_fail_).  The
     // tail graph set is slot-independent (global scratch only) so one set serves every
     // slot; the per-slot segment set bakes the slot's state pointers.
-    // Attaches zero-copy mmap expert pointers (low_ram_experts mode).
-    bool attach_mmap_experts(const uint8_t* const* up_ptrs, const uint8_t* const* down_ptrs,
-                             int count);
-
-private:
     cudaError_t copy_expert_h2d_(void* dev_dst, int gid, int stage_idx, cudaStream_t stream,
                                  bool advise_cold);
     cudaError_t trunk_gemv_(const void* weight, bool is_iq4_nl, const __nv_bfloat16* d_x_bf16,
@@ -1188,6 +1215,8 @@ private:
     cudaError_t lm_head_gemv_(cudaStream_t stream);
     cudaError_t load_host_embed_decode_(int token, cudaStream_t stream);
     cudaError_t load_host_embed_chunk_(const int* tokens, int C, cudaStream_t stream);
+    cudaError_t spec_push_taps_dev_(int pos0, int n_tokens, cudaStream_t stream);
+    void spec_destroy_();
 
     cudaError_t enqueue_segment_(int slot, int seg, int pos, int token,
                                  const C3StepScalars* scal, cudaStream_t stream);
@@ -1386,6 +1415,19 @@ private:
     std::vector<int> seg_moe_block_;    // [n_moe_] the MoE block whose pre-part closes it
     std::vector<int16_t> blk_m_idx_;    // [n_blocks_] per-block Mamba-2 index (M blocks)
     std::vector<int16_t> blk_a_idx_;    // [n_blocks_] per-block attention index (A blocks)
+
+    // ---- Phase 3: DFlash2 speculative decoding + Mamba-2 rollback state ----
+    spec::C3DFlash2Gpu* dflash2_ = nullptr;
+    float* d_spec_conv_ = nullptr;      // [n_mamba * kConvStatePerSlot] (~1.6 MiB)
+    float* d_spec_ssm_ = nullptr;       // [n_mamba * kSsmStatePerSlot] (~46.0 MiB)
+    float* d_spec_ip_ = nullptr;        // [n_mamba * 8 * kInProjRows] (~7.6 MiB)
+    float* d_spec_taps_ = nullptr;      // [spec_taps_cap_ * spec_n_taps_ * d_model]
+    int* h_spec_verify_ = nullptr;      // pinned [8 * 2] (argmax + nonfinite per verify pos)
+    int spec_taps_cap_ = 0;
+    int spec_n_taps_ = 0;
+    size_t spec_rollback_vram_ = 0;
+    bool spec_verifying_ = false;
+    std::vector<int8_t> spec_tap_slot_; // [n_blocks_] -> 0..spec_n_taps_-1 or -1
 };
 
 #endif  // __CUDACC__

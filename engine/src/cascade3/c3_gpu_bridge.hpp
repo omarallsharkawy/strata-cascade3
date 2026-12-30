@@ -304,4 +304,19 @@ int c3_gpu_bridge_decode_step_sample_gpu(C3GpuBridge engine, int slot, int token
 // token just decoded, kC3GpuVocab floats.  Null when the engine is not inited.
 const float* c3_gpu_bridge_host_logits(C3GpuBridge engine);
 
+// ---- Phase 3: DFlash2 speculative decoding + device-side Mamba-2 rollback ----
+bool c3_gpu_bridge_spec_load_dflash2(C3GpuBridge engine, const std::string& gguf_path,
+                                     int causal_override, std::string& err);
+void c3_gpu_bridge_spec_reset_context(C3GpuBridge engine);
+bool c3_gpu_bridge_spec_ready(C3GpuBridge engine);
+size_t c3_gpu_bridge_spec_vram_bytes(C3GpuBridge engine);
+int c3_gpu_bridge_spec_max_draft(C3GpuBridge engine);
+int c3_gpu_bridge_spec_draft(C3GpuBridge engine, int slot, int pos, int anchor, int n_draft,
+                             int* out_draft, void* stream);
+int c3_gpu_bridge_spec_verify_chunk(C3GpuBridge engine, int slot, const int* tokens, int n_tokens,
+                                    bool greedy_only, int* out_argmax, float* out_logits_host,
+                                    void* stream);
+int c3_gpu_bridge_spec_commit(C3GpuBridge engine, int slot, int start_pos, int keep_tokens,
+                              int total_verified, void* stream);
+
 }  // namespace strata::cascade3::gpu::bridge

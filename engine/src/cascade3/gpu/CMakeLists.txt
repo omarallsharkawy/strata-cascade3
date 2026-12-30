@@ -49,9 +49,20 @@ endif()
 
 set(_c3_gpu_engine "off")
 if("CUDA" IN_LIST _c3_gpu_languages)
-    add_library(c3_gpu_engine STATIC c3_gpu_engine.cu)
-    target_include_directories(c3_gpu_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-    target_link_libraries(c3_gpu_engine PUBLIC CUDA::cudart CUDA::cublas)
+    if(TARGET c3_strata_dequant)
+        add_library(c3_gpu_engine STATIC c3_gpu_engine.cu)
+        target_include_directories(c3_gpu_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+        target_link_libraries(c3_gpu_engine PUBLIC c3_strata_dequant CUDA::cudart CUDA::cublas)
+    else()
+        add_library(c3_gpu_engine STATIC
+            c3_gpu_engine.cu
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../quant/dequant.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../quant/types.cpp)
+        target_include_directories(c3_gpu_engine PUBLIC
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../../include)
+        target_link_libraries(c3_gpu_engine PUBLIC CUDA::cudart CUDA::cublas)
+    endif()
     # The sampled decode's parity check: the on-card sampler must answer what the exact
     # host sampler answers (same row, same draw), with the overflow / tail-guard rows
     # coming back as the -1 sentinel the engine's sampled path falls back on.  Compiling

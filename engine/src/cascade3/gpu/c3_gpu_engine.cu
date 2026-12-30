@@ -85,6 +85,7 @@
 #include "../quant/c3_q4g32_cuda.cuh"
 #define C3_GGML_QUANTS_CUDA_IMPLEMENTATION
 #include "../quant/c3_ggml_quants_cuda.cuh"
+#include "../spec/c3_dflash2_cuda.cuh"
 
 #include "c3_gpu_engine.hpp"
 #include "../c3_host_snap_cache.hpp"  // the KV host buffer's chunk order (the layout contract)
@@ -2779,6 +2780,7 @@ void C3GpuEngine::destroy() {
         cudaFreeHost(h_cpu_prefill_out_);
         h_cpu_prefill_out_ = nullptr;
     }
+    spec_destroy_();
     vram_bytes_ = 0;
     pinned_bytes_ = 0;
     n_blocks_ = 0;
@@ -3826,6 +3828,13 @@ cudaError_t C3GpuEngine::enqueue_segment_(int slot, int seg, int pos, int token,
             C3Mamba2Dims::kRmsEps, stream));
         if (blk_cap_ != nullptr && scal == nullptr && bi >= 1)
             C3_GPU_CUDA_CHECK(capture_block_rows_(bi, d_x_, stream));
+        if (dflash2_ != nullptr && scal == nullptr && bi >= 1 &&
+            spec_tap_slot_[(size_t)(bi - 1)] >= 0) {
+            const int ts = spec_tap_slot_[(size_t)(bi - 1)];
+            C3_GPU_CUDA_CHECK(cudaMemcpyAsync(
+                d_spec_taps_ + (size_t)ts * (size_t)d_model, d_x_,
+                sizeof(float) * (size_t)d_model, cudaMemcpyDeviceToDevice, stream));
+        }
         switch (kind) {
         case BlockKind::MAMBA2: {
             const int m_i = blk_m_idx_[(size_t)bi];
@@ -4248,6 +4257,10 @@ cudaError_t C3GpuEngine::decode_step_impl_(int slot, int token, int* out_token, 
         C3_GPU_CUDA_CHECK(run_expert_section_(slot, seg, stream));
     }
 
+    if (dflash2_ != nullptr) {
+        C3_GPU_CUDA_CHECK(spec_push_taps_dev_(pos, 1, stream));
+    }
+
     // The tail (the mode's close; tail_idx 0 = no logits, 1 = the greedy argmax, 2 = the
     // host-logits row, 3 = the on-card sampled decode - the sampler kernels launch
     // uncaptured in both roads, their params/u move every token).
@@ -4449,6 +4462,14 @@ cudaError_t C3GpuEngine::prefill_chunk(int slot, const int* tokens, int n_tokens
             C3_GPU_CUDA_CHECK(trunk_gemm_(mb.in_proj, (mb.quant_flags & kC3TrunkMambaInProjIQ4NL) != 0,
                                           d_x_bf16_chunk_, d_ip_chunk_, D::kInProjRows, d_model, C,
                                           stream));
+            if (spec_verifying_ && d_spec_ip_ != nullptr && C <= spec::kC3Df2MaxBlock) {
+                const size_t layer_stride =
+                    (size_t)spec::kC3Df2MaxBlock * (size_t)D::kInProjRows;
+                C3_GPU_CUDA_CHECK(cudaMemcpyAsync(
+                    d_spec_ip_ + (size_t)(m_i - 1) * layer_stride, d_ip_chunk_,
+                    sizeof(float) * (size_t)C * (size_t)D::kInProjRows,
+                    cudaMemcpyDeviceToDevice, stream));
+            }
             c3_gpu_conv_chunk_kernel<<<dim3((unsigned)((D::kXBC + 255) / 256)), dim3(256), 0, stream>>>(
                 mb.conv_weight, mb.conv_bias, d_ip_chunk_, d_conv_out_chunk_,
                 conv_state_(slot, m_i - 1), C);
@@ -4927,9 +4948,21 @@ cudaError_t C3GpuEngine::prefill_chunk(int slot, const int* tokens, int n_tokens
         C3_GPU_CUDA_CHECK(c3_gpu_launch_residual_add(d_x_chunk_, d_m_out_chunk_, C * d_model, stream));
         // The parity block capture's point 1 + bi: the residual stream after block bi.
         C3_GPU_CUDA_CHECK(capture_block_rows_(1 + bi, d_x_chunk_, stream));
+        if (dflash2_ != nullptr && spec_tap_slot_[(size_t)bi] >= 0 && C <= spec_taps_cap_) {
+            const int ts = spec_tap_slot_[(size_t)bi];
+            const size_t dst_pitch = (size_t)spec_n_taps_ * (size_t)d_model * sizeof(float);
+            const size_t src_pitch = (size_t)d_model * sizeof(float);
+            C3_GPU_CUDA_CHECK(cudaMemcpy2DAsync(
+                d_spec_taps_ + (size_t)ts * (size_t)d_model, dst_pitch,
+                d_x_chunk_, src_pitch, src_pitch, (size_t)C,
+                cudaMemcpyDeviceToDevice, stream));
+        }
     }
 
     kv_pos_[(size_t)slot] = pos + C;
+    if (dflash2_ != nullptr && !spec_verifying_ && C <= spec_taps_cap_) {
+        C3_GPU_CUDA_CHECK(spec_push_taps_dev_(pos, C, stream));
+    }
 
     if (!need_logits) return cudaSuccess;
 
@@ -5055,6 +5088,282 @@ cudaError_t C3GpuEngine::capture_block_rows_(int point, const float* dev_src,
                                       cudaMemcpyDeviceToHost, stream));
     if (point + 1 > c.captured_points) c.captured_points = point + 1;
     return cudaSuccess;
+}
+
+// ---- Phase 3: DFlash2 speculative decoding + fast device-side Mamba-2 rollback ----
+
+void C3GpuEngine::spec_destroy_() {
+    if (dflash2_ != nullptr) {
+        delete dflash2_;
+        dflash2_ = nullptr;
+    }
+    if (d_spec_conv_ != nullptr) { cudaFree(d_spec_conv_); d_spec_conv_ = nullptr; }
+    if (d_spec_ssm_ != nullptr) { cudaFree(d_spec_ssm_); d_spec_ssm_ = nullptr; }
+    if (d_spec_ip_ != nullptr) { cudaFree(d_spec_ip_); d_spec_ip_ = nullptr; }
+    if (d_spec_taps_ != nullptr) { cudaFree(d_spec_taps_); d_spec_taps_ = nullptr; }
+    if (h_spec_verify_ != nullptr) { cudaFreeHost(h_spec_verify_); h_spec_verify_ = nullptr; }
+    spec_taps_cap_ = 0;
+    spec_n_taps_ = 0;
+    spec_rollback_vram_ = 0;
+    spec_verifying_ = false;
+    spec_tap_slot_.clear();
+}
+
+bool C3GpuEngine::spec_ready() const { return dflash2_ != nullptr && dflash2_->ready(); }
+
+size_t C3GpuEngine::spec_vram_bytes() const {
+    return (dflash2_ != nullptr ? dflash2_->vram_bytes() : 0u) + spec_rollback_vram_;
+}
+
+int C3GpuEngine::spec_max_draft() const {
+    return dflash2_ != nullptr ? dflash2_->config().max_draft() : 0;
+}
+
+void C3GpuEngine::spec_reset_context() {
+    if (dflash2_ != nullptr) dflash2_->reset_context();
+}
+
+bool C3GpuEngine::spec_load_dflash2(const std::string& gguf_path, int causal_override,
+                                    std::string& err) {
+    using D = C3Mamba2Dims;
+    using A = C3AttnDims;
+    if (!inited_) {
+        err = "dflash2: GPU engine is not initialized";
+        return false;
+    }
+    spec_destroy_();
+
+    auto* df = new spec::C3DFlash2Gpu();
+    if (!df->init(gguf_path, causal_override, err)) {
+        delete df;
+        return false;
+    }
+    const auto& dcfg = df->config();
+    if (dcfg.embedding_length != A::kDModel) {
+        err = "dflash2: embedding_length=" + std::to_string(dcfg.embedding_length) +
+              " does not match Cascade-3 d_model=" + std::to_string(A::kDModel);
+        delete df;
+        return false;
+    }
+
+    spec_tap_slot_.assign((size_t)n_blocks_, -1);
+    spec_n_taps_ = static_cast<int>(dcfg.target_layers.size());
+    for (int i = 0; i < spec_n_taps_; ++i) {
+        const int l = dcfg.target_layers[(size_t)i];
+        if (l < 0 || l >= n_blocks_) {
+            err = "dflash2: target layer " + std::to_string(l) + " out of range [0," +
+                  std::to_string(n_blocks_) + ")";
+            delete df;
+            return false;
+        }
+        spec_tap_slot_[(size_t)l] = static_cast<int8_t>(i);
+    }
+
+    // Allocate device-side Mamba-2 rollback buffers (~55 MiB) + tap staging buffer.
+    spec_taps_cap_ = std::max(max_chunk_, spec::kC3Df2MaxBlock);
+    const size_t conv_b = (size_t)n_mamba_ * (size_t)D::kConvStatePerSlot * sizeof(float);
+    const size_t ssm_b = (size_t)n_mamba_ * (size_t)D::kSsmStatePerSlot * sizeof(float);
+    const size_t ip_b =
+        (size_t)n_mamba_ * (size_t)spec::kC3Df2MaxBlock * (size_t)D::kInProjRows * sizeof(float);
+    const size_t taps_b =
+        (size_t)spec_taps_cap_ * (size_t)spec_n_taps_ * (size_t)A::kDModel * sizeof(float);
+
+    auto alloc_spec = [&](void** p, size_t bytes) -> bool {
+        if (bytes == 0) { *p = nullptr; return true; }
+        cudaError_t rc = cudaMalloc(p, bytes);
+        if (rc != cudaSuccess) {
+            err = std::string("dflash2: rollback cudaMalloc(") + std::to_string(bytes) +
+                  ") failed: " + cudaGetErrorString(rc);
+            return false;
+        }
+        spec_rollback_vram_ += bytes;
+        return true;
+    };
+
+    if (!alloc_spec(reinterpret_cast<void**>(&d_spec_conv_), conv_b) ||
+        !alloc_spec(reinterpret_cast<void**>(&d_spec_ssm_), ssm_b) ||
+        !alloc_spec(reinterpret_cast<void**>(&d_spec_ip_), ip_b) ||
+        !alloc_spec(reinterpret_cast<void**>(&d_spec_taps_), taps_b) ||
+        cudaHostAlloc(reinterpret_cast<void**>(&h_spec_verify_),
+                      sizeof(int) * (size_t)spec::kC3Df2MaxBlock * 2u,
+                      cudaHostAllocDefault) != cudaSuccess) {
+        delete df;
+        spec_destroy_();
+        if (err.empty()) err = "dflash2: pinned host verify stage alloc failed";
+        return false;
+    }
+
+    // Disable CUDA decode graphs while DFlash2 is active so single-token tap capture stays
+    // on the direct road.
+    if (graphs_live_) {
+        invalidate_graphs_();
+        graphs_live_ = false;
+    }
+    dflash2_ = df;
+    return true;
+}
+
+cudaError_t C3GpuEngine::spec_push_taps_dev_(int pos0, int n_tokens, cudaStream_t stream) {
+    if (dflash2_ == nullptr || !dflash2_->ready() || n_tokens <= 0) return cudaSuccess;
+    return dflash2_->push_context_dev(d_spec_taps_, pos0, n_tokens, stream);
+}
+
+cudaError_t C3GpuEngine::spec_draft(int slot, int pos, int anchor, int n_draft, int* out_draft,
+                                    cudaStream_t stream) {
+    using A = C3AttnDims;
+    (void)slot;
+    if (!inited_ || dflash2_ == nullptr || !dflash2_->ready() || stream == nullptr ||
+        out_draft == nullptr || n_draft < 1 || n_draft > dflash2_->config().max_draft())
+        return cudaErrorInvalidValue;
+
+    const int b = n_draft + 1;
+    const int d_model = A::kDModel;
+    const int mask_id = dflash2_->config().mask_token_id;
+    int ids[spec::kC3Df2MaxBlock];
+    ids[0] = anchor;
+    for (int i = 1; i < b; ++i) ids[i] = mask_id;
+
+    // Load b embeddings [anchor, mask, ..., mask] into dflash2_->dev_embed_buf().
+    if (weights_.embed_host != nullptr) {
+        const size_t rb = quant::c3_ggml_type_row_bytes(weights_.embed_host_ggml_type, d_model);
+        if (rb == 0 || h_embed_chunk_ == nullptr) return cudaErrorInvalidValue;
+        for (int i = 0; i < b; ++i) {
+            const int tok = ids[i];
+            if (tok < 0 || tok >= kC3GpuVocab) return cudaErrorInvalidValue;
+            if (!quant::c3_ggml_dequant_row(
+                    weights_.embed_host_ggml_type,
+                    weights_.embed_host + (size_t)tok * rb,
+                    h_embed_chunk_ + (size_t)i * (size_t)d_model, d_model))
+                return cudaErrorInvalidValue;
+        }
+        C3_GPU_CUDA_CHECK(cudaMemcpyAsync(dflash2_->dev_embed_buf(), h_embed_chunk_,
+                                          sizeof(float) * (size_t)b * (size_t)d_model,
+                                          cudaMemcpyHostToDevice, stream));
+    } else {
+        std::memcpy(h_stage_chunk_, ids, sizeof(int) * (size_t)b);
+        C3_GPU_CUDA_CHECK(cudaMemcpyAsync(d_tok_chunk_, h_stage_chunk_, sizeof(int) * (size_t)b,
+                                          cudaMemcpyHostToDevice, stream));
+        C3_GPU_CUDA_CHECK(c3_gpu_launch_embed_gather(
+            weights_.embed, d_tok_chunk_, dflash2_->dev_embed_buf(), d_model, b, stream));
+    }
+
+    // Run 5-layer DFlash2 forward pass -> normalized draft hidden states in dev_draft_hidden().
+    C3_GPU_CUDA_CHECK(dflash2_->forward_block_dev(pos, b, stream));
+
+    // Score each draft position with the target's shared lm_head (Q8_0 or BF16) + GPU top-K.
+    const float* d_draft_h = dflash2_->dev_draft_hidden();
+    for (int i = 0; i < n_draft; ++i) {
+        C3_GPU_CUDA_CHECK(cudaMemcpyAsync(d_x_norm_, d_draft_h + (size_t)i * (size_t)d_model,
+                                          sizeof(float) * (size_t)d_model,
+                                          cudaMemcpyDeviceToDevice, stream));
+        if (!weights_.lm_head_is_q8_0) {
+            C3_GPU_CUDA_CHECK(c3_gpu_launch_f32_to_bf16(d_x_norm_, d_x_bf16_, d_model, stream));
+        }
+        C3_GPU_CUDA_CHECK(lm_head_gemv_(stream));
+        C3_GPU_CUDA_CHECK(dflash2_->select_topk_row_dev(i, d_logits_, kC3GpuVocab, stream));
+    }
+
+    // Finish Markov bigram selection on host RAM (<10 KiB D2H, <0.02 ms).
+    return dflash2_->finish_select_host(anchor, n_draft, out_draft, stream);
+}
+
+cudaError_t C3GpuEngine::spec_verify_chunk(int slot, const int* tokens, int n_tokens,
+                                           bool greedy_only, int* out_argmax,
+                                           float* out_logits_host, cudaStream_t stream) {
+    using A = C3AttnDims;
+    using E = C3MoeDims;
+    if (!inited_ || dflash2_ == nullptr || !dflash2_->ready() || stream == nullptr ||
+        tokens == nullptr || n_tokens < 1 || n_tokens > spec::kC3Df2MaxBlock)
+        return cudaErrorInvalidValue;
+    if (greedy_only && out_argmax == nullptr) return cudaErrorInvalidValue;
+    if (!greedy_only && out_logits_host == nullptr) return cudaErrorInvalidValue;
+
+    // 1. Fast device-side Mamba-2 snapshot (47.6 MiB D2D, ~0.18 ms on RTX 4060).
+    C3_GPU_CUDA_CHECK(save_slot_states(slot, d_spec_conv_, d_spec_ssm_, stream));
+
+    // 2. Run batched chunk verification while recording Mamba-2 in_proj + target-layer taps.
+    spec_verifying_ = true;
+    const cudaError_t prc = prefill_chunk(slot, tokens, n_tokens, nullptr, false, stream);
+    spec_verifying_ = false;
+    if (prc != cudaSuccess) return prc;
+
+    // 3. Score all n_tokens positions through final_norm + lm_head.
+    const int d_model = A::kDModel;
+    for (int j = 0; j < n_tokens; ++j) {
+        C3_GPU_CUDA_CHECK(cudaMemcpyAsync(d_x_, d_x_chunk_ + (size_t)j * (size_t)d_model,
+                                          sizeof(float) * (size_t)d_model,
+                                          cudaMemcpyDeviceToDevice, stream));
+        C3_GPU_CUDA_CHECK(c3_gpu_launch_rmsnorm(d_x_, weights_.final_norm, d_x_norm_, d_model,
+                                                C3Mamba2Dims::kRmsEps, stream));
+        if (!weights_.lm_head_is_q8_0) {
+            C3_GPU_CUDA_CHECK(c3_gpu_launch_f32_to_bf16(d_x_norm_, d_x_bf16_, d_model, stream));
+        }
+        C3_GPU_CUDA_CHECK(lm_head_gemv_(stream));
+        if (greedy_only) {
+            C3_GPU_CUDA_CHECK(c3_gpu_launch_argmax(d_logits_, kC3GpuVocab, d_argmax_partials_,
+                                                   argmax_blocks_, d_argmax_out_,
+                                                   d_logits_nonfinite_, stream));
+            C3_GPU_CUDA_CHECK(cudaMemcpyAsync(h_spec_verify_ + j * 2, d_argmax_out_, sizeof(int),
+                                              cudaMemcpyDeviceToHost, stream));
+            C3_GPU_CUDA_CHECK(cudaMemcpyAsync(h_spec_verify_ + j * 2 + 1, d_logits_nonfinite_,
+                                              sizeof(int), cudaMemcpyDeviceToHost, stream));
+        } else {
+            C3_GPU_CUDA_CHECK(cudaMemcpyAsync(
+                out_logits_host + (size_t)j * (size_t)kC3GpuVocab, d_logits_,
+                sizeof(float) * (size_t)kC3GpuVocab, cudaMemcpyDeviceToHost, stream));
+        }
+    }
+    C3_GPU_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    int any_nf = 0;
+    if (greedy_only) {
+        for (int j = 0; j < n_tokens; ++j) {
+            out_argmax[j] = h_spec_verify_[j * 2];
+            if (h_spec_verify_[j * 2 + 1] != 0) any_nf = 1;
+        }
+    } else {
+        const size_t total = (size_t)n_tokens * (size_t)kC3GpuVocab;
+        for (size_t i = 0; i < total; ++i) {
+            if (!isfinite(out_logits_host[i])) { any_nf = 1; break; }
+        }
+    }
+    if (h_stage_ != nullptr) h_stage_[E::kTopK + 1] = any_nf;
+    return cudaSuccess;
+}
+
+cudaError_t C3GpuEngine::spec_commit(int slot, int start_pos, int keep_tokens, int total_verified,
+                                     cudaStream_t stream) {
+    using D = C3Mamba2Dims;
+    if (!inited_ || dflash2_ == nullptr || !dflash2_->ready() || stream == nullptr ||
+        keep_tokens < 1 || keep_tokens > total_verified || total_verified > spec::kC3Df2MaxBlock)
+        return cudaErrorInvalidValue;
+
+    if (keep_tokens < total_verified) {
+        // Restore pre-verify Mamba-2 snapshot and replay ONLY the 23 Mamba-2 conv+SSM kernels
+        // on the recorded in_proj rows for keep_tokens (0 MoE / 0 Attention / <0.6 ms total!).
+        C3_GPU_CUDA_CHECK(restore_slot_states(slot, d_spec_conv_, d_spec_ssm_, stream));
+        const size_t layer_stride =
+            (size_t)spec::kC3Df2MaxBlock * (size_t)D::kInProjRows;
+        for (int m_i = 0; m_i < n_mamba_; ++m_i) {
+            const C3GpuMambaDeviceBlock& mb = weights_.mamba[m_i];
+            const float* ip_saved = d_spec_ip_ + (size_t)m_i * layer_stride;
+            c3_gpu_conv_chunk_kernel<<<dim3((unsigned)((D::kXBC + 255) / 256)), dim3(256), 0, stream>>>(
+                mb.conv_weight, mb.conv_bias, ip_saved, d_conv_out_chunk_,
+                conv_state_(slot, m_i), keep_tokens);
+            C3_GPU_CUDA_CHECK(cudaGetLastError());
+            c3_gpu_dt_decay_batch_kernel<<<dim3((unsigned)keep_tokens), dim3((unsigned)D::kDt), 0, stream>>>(
+                ip_saved, mb.dt_bias, mb.a_log, d_dt_chunk_, d_decay_chunk_, keep_tokens);
+            C3_GPU_CUDA_CHECK(cudaGetLastError());
+            c3_gpu_ssm_chunk_kernel<<<dim3((unsigned)D::kDInner), dim3((unsigned)D::kDState), 0, stream>>>(
+                d_conv_out_chunk_, d_dt_chunk_, d_decay_chunk_, mb.d_skip, d_y_chunk_,
+                ssm_state_(slot, m_i), keep_tokens);
+            C3_GPU_CUDA_CHECK(cudaGetLastError());
+        }
+        kv_pos_[(size_t)slot] = start_pos + keep_tokens;
+    }
+
+    // Push the keep_tokens accepted target-layer tap rows into DFlash2's KV ring.
+    return spec_push_taps_dev_(start_pos, keep_tokens, stream);
 }
 
 }  // namespace strata::cascade3::gpu

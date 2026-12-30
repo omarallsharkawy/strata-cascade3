@@ -154,6 +154,7 @@
 #include "quant/c3_qg64a.hpp"  // the affine expert formats (dtypes 4/5): the same read road
 #include "quant/c3_ggml_quants.hpp"  // GGML Q2_0, IQ4_NL, Q8_0, Q4_0, Q5_0, F16 trunk/expert support
 #include "runtime/c3_forward.hpp"
+#include "spec/c3_dflash2.hpp"
 #include "mamba2/c3_mamba2_ref.hpp"
 #include "attn/c3_attn_ref.hpp"
 #include "moe/c3_moe_ref.hpp"
@@ -267,7 +268,10 @@ void log_line(const std::string& msg) {
 
 struct Args {
     std::string model_dir;
-    std::string pack_path;  // a .c3q pack; the alternative weight source to --model-dir
+    std::string pack_path;  // a .c3q pack or .gguf; the alternative weight source to --model-dir
+    std::string draft_path; // --draft / --dflash2 FILE.gguf: DFlash2 speculative drafter
+    int spec_max_draft = 7; // --spec-max-draft N (1..7, capped by drafter block_size - 1)
+    int spec_causal = -1;   // --spec-causal 0|1 (-1 = use GGUF dflash.attention.causal)
     long long ctx = kDefaultCtx;
     int slots = 1;
     bool plan_only = false;
@@ -456,6 +460,17 @@ Args parse_args(int argc, char** argv) {
             a.model_dir = value(name);
         } else if (name == "--pack" || name == "--gguf") {
             a.pack_path = value(name);
+        } else if (name == "--draft" || name == "--dflash2") {
+            a.draft_path = value(name);
+        } else if (name == "--spec-max-draft") {
+            a.spec_max_draft = int_value(name);
+            if (a.spec_max_draft < 1 || a.spec_max_draft > spec::kC3Df2MaxBlock - 1)
+                die("--spec-max-draft must be between 1 and " +
+                    std::to_string(spec::kC3Df2MaxBlock - 1));
+        } else if (name == "--spec-causal") {
+            a.spec_causal = int_value(name);
+            if (a.spec_causal != 0 && a.spec_causal != 1)
+                die("--spec-causal must be 0 or 1");
         } else if (name == "--ctx") {
             const long long v = int_value(name);
             if (v < 1) die("--ctx must be at least 1 token");
@@ -3037,6 +3052,31 @@ public:
         loaded_ = true;
         return true;
     }
+    // Configures optional DFlash2 drafter path before load/load_pack so VRAM planning
+    // reserves space for the drafter (~360 MiB) before sizing the resident expert pool.
+    void set_draft_config(const std::string& path, int max_draft, int causal_override) {
+        draft_path_ = path;
+        spec_max_draft_ask_ = max_draft;
+        spec_causal_override_ = causal_override;
+    }
+
+    bool load_dflash2_if_configured(std::string& err) {
+        if (draft_path_.empty()) return true;
+        if (!gpu::bridge::c3_gpu_bridge_spec_load_dflash2(eng_, draft_path_, spec_causal_override_, err))
+            return false;
+        const int cap = gpu::bridge::c3_gpu_bridge_spec_max_draft(eng_);
+        spec_max_draft_ = std::max(1, std::min(spec_max_draft_ask_, cap));
+        spec_active_ = true;
+        return true;
+    }
+
+    bool spec_active() const { return spec_active_; }
+    size_t spec_vram_bytes() const { return gpu::bridge::c3_gpu_bridge_spec_vram_bytes(eng_); }
+    int spec_max_draft() const { return spec_max_draft_; }
+    uint64_t spec_rounds() const { return spec_rounds_; }
+    uint64_t spec_drafted() const { return spec_drafted_; }
+    uint64_t spec_accepted() const { return spec_accepted_; }
+
     // prefills the whole prompt (chunked expert-grouped prefill on the uncached suffix;
     // prefix cache reuses exact Mamba-2/KV checkpoints across turns) and every later call
     // feeds the last generated token.  Greedy (temperature <= 0) keeps the on-card argmax
@@ -3060,6 +3100,11 @@ public:
             cur_slot_ = requests_ % n_slots_;
             ++requests_;
             reset_perf_stats();  // the request's DONE perf line reports this request alone
+            spec_queue_.clear();
+            spec_queue_pos_ = 0;
+            spec_rounds_ = 0;
+            spec_drafted_ = 0;
+            spec_accepted_ = 0;
             rng_ = gpu::c3_gpu_splitmix_seed(req.seed);  // the draw stream this request replays
             C3PrefixRing& ring = slot_rings_[static_cast<size_t>(cur_slot_)];
             size_t reuse = 0;
@@ -3197,6 +3242,23 @@ public:
                 prefill_progress_(done, n_prompt, ms,
                                   ms > 0.0 ? static_cast<double>(computed) * 1000.0 / ms : 0.0);
             };
+            if (spec_active_) {
+                const bool ctx_ok =
+                    start > 0 && spec_ctx_tokens_.size() >= start &&
+                    std::equal(req.prompt.begin(),
+                               req.prompt.begin() + static_cast<std::ptrdiff_t>(start),
+                               spec_ctx_tokens_.begin());
+                if (!ctx_ok) {
+                    if (start > 0) {
+                        if (!reset_slot_(cur_slot_, err)) return false;
+                        start = 0;
+                    }
+                    gpu::bridge::c3_gpu_bridge_spec_reset_context(eng_);
+                    spec_ctx_tokens_.clear();
+                } else {
+                    spec_ctx_tokens_.resize(start);
+                }
+            }
             size_t pp_done = start;
             // The chunked road covers ALL of the prompt: a sampled request's last prompt token
             // rides inside the final chunk and the on-GPU sampler answers the first token from
@@ -3281,17 +3343,115 @@ public:
             // the slot is clean again (F3) - this is also what re-opens the stash after a
             // failed restore's conservative dirty mark above.
             slot_dirty_[static_cast<size_t>(cur_slot_)] = 0;
+            if (spec_active_) spec_ctx_tokens_ = req.prompt;
             next_id = tok;
             return true;
+        }
+        if (spec_queue_pos_ < spec_queue_.size()) {
+            next_id = spec_queue_[spec_queue_pos_++];
+            if (spec_queue_pos_ >= spec_queue_.size()) {
+                spec_queue_.clear();
+                spec_queue_pos_ = 0;
+            }
+            return true;
+        }
+        if (spec_active_ && spec_max_draft_ >= 1) {
+            const int start_pos = gpu::bridge::c3_gpu_bridge_kv_pos(eng_, cur_slot_);
+            const int room = kv_cap_ - start_pos;
+            if (room >= 2) {
+                const int K = std::min(spec_max_draft_, room - 1);
+                const int anchor = generated.back();
+                int draft_ids[spec::kC3Df2MaxBlock];
+                int rc = gpu::bridge::c3_gpu_bridge_spec_draft(eng_, cur_slot_, start_pos, anchor,
+                                                               K, draft_ids, stream_);
+                if (rc != 0) {
+                    err = std::string("gpu spec_draft: ") +
+                          cudaGetErrorString(static_cast<cudaError_t>(rc));
+                    if (c3_gpu_fatal_text(err)) c3_die_gpu_fatal(err);
+                    return false;
+                }
+                int verify_toks[spec::kC3Df2MaxBlock];
+                verify_toks[0] = anchor;
+                for (int i = 0; i < K; ++i) verify_toks[1 + i] = draft_ids[i];
+                const int n_ver = K + 1;
+                spec::C3SpecVerifyResult vres;
+                if (!sampled) {
+                    int argmax_ids[spec::kC3Df2MaxBlock];
+                    rc = gpu::bridge::c3_gpu_bridge_spec_verify_chunk(
+                        eng_, cur_slot_, verify_toks, n_ver, true, argmax_ids, nullptr, stream_);
+                    if (rc != 0) {
+                        err = std::string("gpu spec_verify: ") +
+                              cudaGetErrorString(static_cast<cudaError_t>(rc));
+                        if (c3_gpu_fatal_text(err)) c3_die_gpu_fatal(err);
+                        slot_dirty_[static_cast<size_t>(cur_slot_)] = 1;
+                        return false;
+                    }
+                    if (gpu::bridge::c3_gpu_bridge_last_logits_nonfinite(eng_)) {
+                        err = "non_finite_logits";
+                        slot_dirty_[static_cast<size_t>(cur_slot_)] = 1;
+                        return false;
+                    }
+                    vres = spec::c3_spec_verify_greedy(draft_ids, K, argmax_ids);
+                } else {
+                    const size_t need_f = static_cast<size_t>(n_ver) * static_cast<size_t>(cfg_.vocab_size);
+                    if (spec_logits_.size() < need_f) spec_logits_.resize(need_f);
+                    rc = gpu::bridge::c3_gpu_bridge_spec_verify_chunk(
+                        eng_, cur_slot_, verify_toks, n_ver, false, nullptr, spec_logits_.data(),
+                        stream_);
+                    if (rc != 0) {
+                        err = std::string("gpu spec_verify: ") +
+                              cudaGetErrorString(static_cast<cudaError_t>(rc));
+                        if (c3_gpu_fatal_text(err)) c3_die_gpu_fatal(err);
+                        slot_dirty_[static_cast<size_t>(cur_slot_)] = 1;
+                        return false;
+                    }
+                    if (gpu::bridge::c3_gpu_bridge_last_logits_nonfinite(eng_)) {
+                        err = "non_finite_logits";
+                        slot_dirty_[static_cast<size_t>(cur_slot_)] = 1;
+                        return false;
+                    }
+                    double u_acc[spec::kC3Df2MaxBlock];
+                    for (int i = 0; i < K; ++i) u_acc[i] = gpu::c3_gpu_draw01(rng_);
+                    const double u_bonus = gpu::c3_gpu_draw01(rng_);
+                    vres = spec::c3_spec_verify_sampled(
+                        draft_ids, K, spec_logits_.data(), cfg_.vocab_size, req.temperature,
+                        req.top_k, req.top_p, u_acc, u_bonus);
+                }
+                const int keep = vres.n_accepted + 1;
+                rc = gpu::bridge::c3_gpu_bridge_spec_commit(eng_, cur_slot_, start_pos, keep,
+                                                            n_ver, stream_);
+                if (rc != 0) {
+                    err = std::string("gpu spec_commit: ") +
+                          cudaGetErrorString(static_cast<cudaError_t>(rc));
+                    if (c3_gpu_fatal_text(err)) c3_die_gpu_fatal(err);
+                    slot_dirty_[static_cast<size_t>(cur_slot_)] = 1;
+                    return false;
+                }
+                for (int i = 0; i < keep; ++i) {
+                    live_tokens_[static_cast<size_t>(cur_slot_)].push_back(verify_toks[i]);
+                    spec_ctx_tokens_.push_back(verify_toks[i]);
+                }
+                ++spec_rounds_;
+                spec_drafted_ += static_cast<uint64_t>(K);
+                spec_accepted_ += static_cast<uint64_t>(vres.n_accepted);
+                next_id = vres.emitted[0];
+                if (vres.emitted.size() > 1) {
+                    spec_queue_.assign(vres.emitted.begin() + 1, vres.emitted.end());
+                    spec_queue_pos_ = 0;
+                }
+                return true;
+            }
         }
         if (sampled) {
             if (!sample_next_(cur_slot_, generated.back(), req, next_id, err)) return false;
             live_tokens_[static_cast<size_t>(cur_slot_)].push_back(generated.back());
+            if (spec_active_) spec_ctx_tokens_.push_back(generated.back());
             return true;
         }
         int tok = 0;
         if (!decode_tok_(cur_slot_, generated.back(), tok, err)) return false;
         live_tokens_[static_cast<size_t>(cur_slot_)].push_back(generated.back());
+        if (spec_active_) spec_ctx_tokens_.push_back(generated.back());
         next_id = tok;
         return true;
     }
@@ -4656,8 +4816,10 @@ private:
             compact_trunk_ ? static_cast<uint64_t>(cfg_.mamba_in_proj_rows()) *
                                  static_cast<uint64_t>(cfg_.hidden_size) * 2u
                            : 0u;
+        const uint64_t spec_reserve = draft_path_.empty() ? 0u : (360ull << 20);
         const auto slots_for = [&](uint64_t scratch) -> int {
-            const uint64_t fixed = kv_bytes_ + state_bytes_ + scratch + compact_scratch + reserve_bytes;
+            const uint64_t fixed =
+                kv_bytes_ + state_bytes_ + scratch + compact_scratch + spec_reserve + reserve_bytes;
             uint64_t room = 0;
             if (static_cast<uint64_t>(free_b) > fixed) room = static_cast<uint64_t>(free_b) - fixed;
             uint64_t slots = room / expert_bytes_;
@@ -5415,6 +5577,20 @@ private:
     };
     std::vector<C3PrefixRing> slot_rings_;  // [slot]
     std::vector<CkptPool> ckpt_pools_;      // [slot]
+
+    // Phase 3: DFlash2 speculative decoding state
+    std::string draft_path_;
+    int spec_max_draft_ask_ = 7;
+    int spec_causal_override_ = -1;
+    int spec_max_draft_ = 0;
+    bool spec_active_ = false;
+    std::vector<int> spec_queue_;
+    size_t spec_queue_pos_ = 0;
+    std::vector<int> spec_ctx_tokens_;
+    std::vector<float> spec_logits_;
+    uint64_t spec_rounds_ = 0;
+    uint64_t spec_drafted_ = 0;
+    uint64_t spec_accepted_ = 0;
 };
 
 // The cuda serve path: the card check, the engine load, the warmup decode, then the same
@@ -5452,6 +5628,9 @@ int run_serve_gpu(const Args& a, const C3Config& cfg) {
 
     GpuEngine engine(cfg, a.slots, a.ctx, resolve_kv_dtype(a), resolve_elastic_kv(a, a.ctx),
                      a.prefill_chunk);
+    if (!a.draft_path.empty()) {
+        engine.set_draft_config(a.draft_path, a.spec_max_draft, a.spec_causal);
+    }
     if (engine.ctx_clamped())
         log_line("gpu: --ctx " + std::to_string(a.ctx) + " is past the " +
                  std::to_string(c3plan::KV_CTX_CEILING) + "-token acceptance ceiling: the card-side "
@@ -5480,6 +5659,18 @@ int run_serve_gpu(const Args& a, const C3Config& cfg) {
         else
             loaded = engine.load(a.model_dir, a.vram_experts_mb, a.vram_reserve_mib, err);
         if (!loaded) return gpu_fail("the engine start failed: " + err, a.cpu_fallback);
+        if (!a.draft_path.empty()) {
+            if (!engine.load_dflash2_if_configured(err))
+                return gpu_fail("the DFlash2 drafter load failed: " + err, a.cpu_fallback);
+            char dbuf[192];
+            std::snprintf(dbuf, sizeof dbuf,
+                          "gpu: DFlash2 drafter loaded (%s): %.1f MiB VRAM (incl. Mamba-2 rollback), "
+                          "max_draft=%d",
+                          a.draft_path.c_str(),
+                          static_cast<double>(engine.spec_vram_bytes()) / (1024.0 * 1024.0),
+                          engine.spec_max_draft());
+            log_line(dbuf);
+        }
         const double secs =
             std::chrono::duration_cast<std::chrono::duration<double>>(std::chrono::steady_clock::now() - t0)
                 .count();
@@ -5598,11 +5789,25 @@ int run_serve_gpu(const Args& a, const C3Config& cfg) {
             static_cast<uint64_t>(prompt_tokens) + (made > 0 ? static_cast<uint64_t>(made) - 1u : 0u);
         const double h2d_mib_per_tok =
             steps > 0 ? static_cast<double>(st.h2d_bytes) / (1024.0 * 1024.0) / static_cast<double>(steps) : 0.0;
-        std::fprintf(stderr, "[c3] perf: decode_tok_s=%.2f hit_rate=%.1f%% hits=%llu misses=%llu "
-                             "cpu_experts=%llu h2d_mib_per_tok=%.2f graph_launches=%llu\n",
-                     tok_s, hit_rate, (unsigned long long)st.expert_hits,
-                     (unsigned long long)st.expert_misses, (unsigned long long)st.cpu_expert_runs,
-                     h2d_mib_per_tok, (unsigned long long)st.graph_launches);
+        if (engine.spec_rounds() > 0) {
+            const double tok_per_round =
+                static_cast<double>(engine.spec_accepted() + engine.spec_rounds()) /
+                static_cast<double>(engine.spec_rounds());
+            std::fprintf(stderr, "[c3] perf: decode_tok_s=%.2f hit_rate=%.1f%% hits=%llu misses=%llu "
+                                 "cpu_experts=%llu h2d_mib_per_tok=%.2f graph_launches=%llu "
+                                 "spec_accept=%llu/%llu (%.2f tok/round)\n",
+                         tok_s, hit_rate, (unsigned long long)st.expert_hits,
+                         (unsigned long long)st.expert_misses, (unsigned long long)st.cpu_expert_runs,
+                         h2d_mib_per_tok, (unsigned long long)st.graph_launches,
+                         (unsigned long long)engine.spec_accepted(),
+                         (unsigned long long)engine.spec_drafted(), tok_per_round);
+        } else {
+            std::fprintf(stderr, "[c3] perf: decode_tok_s=%.2f hit_rate=%.1f%% hits=%llu misses=%llu "
+                                 "cpu_experts=%llu h2d_mib_per_tok=%.2f graph_launches=%llu\n",
+                         tok_s, hit_rate, (unsigned long long)st.expert_hits,
+                         (unsigned long long)st.expert_misses, (unsigned long long)st.cpu_expert_runs,
+                         h2d_mib_per_tok, (unsigned long long)st.graph_launches);
+        }
         std::fflush(stderr);
     };
 

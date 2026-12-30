@@ -138,6 +138,19 @@ target_compile_options(c3_ggml_quants_test PRIVATE
     $<$<CXX_COMPILER_ID:MSVC>:/W4>)
 target_link_libraries(c3_ggml_quants_test PRIVATE Threads::Threads)
 
+# Shared Strata GGML dequantizer (Q3_K, IQ2_XXS, IQ3_XXS, IQ4_NL, etc.) for DFlash2 & GGUF.
+add_library(c3_strata_dequant STATIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/../quant/dequant.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../quant/types.cpp)
+target_include_directories(c3_strata_dequant PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../../include)
+
+add_executable(c3_dflash2_test spec/c3_dflash2_test.cpp)
+target_include_directories(c3_dflash2_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(c3_dflash2_test PRIVATE c3_strata_dequant)
+target_compile_options(c3_dflash2_test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra>
+    $<$<CXX_COMPILER_ID:MSVC>:/W4>)
+
 add_executable(c3_gguf_test loader/c3_gguf_test.cpp)
 target_include_directories(c3_gguf_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(c3_gguf_test PRIVATE
@@ -260,6 +273,7 @@ target_compile_options(c3_parity_check PRIVATE
 if(STRATA_CASCADE3_MAIN)
   add_executable(strata-cascade3 c3_main.cpp)
   target_include_directories(strata-cascade3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(strata-cascade3 PRIVATE c3_strata_dequant)
   target_compile_options(strata-cascade3 PRIVATE
       $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra>
       $<$<CXX_COMPILER_ID:MSVC>:/W4>)
@@ -337,6 +351,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR OR STRATA_BUILD_TESTS)
   add_test(NAME c3_q8g32_test COMMAND c3_q8g32_test)
   add_test(NAME c3_qg64a_test COMMAND c3_qg64a_test)
   add_test(NAME c3_ggml_quants_test COMMAND c3_ggml_quants_test)
+  add_test(NAME c3_dflash2_test COMMAND c3_dflash2_test)
   add_test(NAME c3_gguf_test COMMAND c3_gguf_test)
   add_test(NAME c3_pack_stats_test COMMAND c3_pack_stats_test)
   if(TARGET strata-cascade3)

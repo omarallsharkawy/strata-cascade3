@@ -325,4 +325,52 @@ const float* c3_gpu_bridge_host_logits(C3GpuBridge engine) {
     return engine == nullptr ? nullptr : impl(engine).host_logits();
 }
 
+bool c3_gpu_bridge_spec_load_dflash2(C3GpuBridge engine, const std::string& gguf_path,
+                                     int causal_override, std::string& err) {
+    if (engine == nullptr) {
+        err = "dflash2: null GPU engine";
+        return false;
+    }
+    return impl(engine).spec_load_dflash2(gguf_path, causal_override, err);
+}
+
+void c3_gpu_bridge_spec_reset_context(C3GpuBridge engine) {
+    if (engine != nullptr) impl(engine).spec_reset_context();
+}
+
+bool c3_gpu_bridge_spec_ready(C3GpuBridge engine) {
+    return engine != nullptr && impl(engine).spec_ready();
+}
+
+size_t c3_gpu_bridge_spec_vram_bytes(C3GpuBridge engine) {
+    return engine == nullptr ? 0u : impl(engine).spec_vram_bytes();
+}
+
+int c3_gpu_bridge_spec_max_draft(C3GpuBridge engine) {
+    return engine == nullptr ? 0 : impl(engine).spec_max_draft();
+}
+
+int c3_gpu_bridge_spec_draft(C3GpuBridge engine, int slot, int pos, int anchor, int n_draft,
+                             int* out_draft, void* stream) {
+    if (engine == nullptr) return cudaErrorInvalidValue;
+    return bridge_rc(impl(engine).spec_draft(slot, pos, anchor, n_draft, out_draft,
+                                             static_cast<cudaStream_t>(stream)));
+}
+
+int c3_gpu_bridge_spec_verify_chunk(C3GpuBridge engine, int slot, const int* tokens, int n_tokens,
+                                    bool greedy_only, int* out_argmax, float* out_logits_host,
+                                    void* stream) {
+    if (engine == nullptr) return cudaErrorInvalidValue;
+    return step_rc(engine, impl(engine).spec_verify_chunk(
+        slot, tokens, n_tokens, greedy_only, out_argmax, out_logits_host,
+        static_cast<cudaStream_t>(stream)), stream);
+}
+
+int c3_gpu_bridge_spec_commit(C3GpuBridge engine, int slot, int start_pos, int keep_tokens,
+                              int total_verified, void* stream) {
+    if (engine == nullptr) return cudaErrorInvalidValue;
+    return bridge_rc(impl(engine).spec_commit(slot, start_pos, keep_tokens, total_verified,
+                                              static_cast<cudaStream_t>(stream)));
+}
+
 }  // namespace strata::cascade3::gpu::bridge
