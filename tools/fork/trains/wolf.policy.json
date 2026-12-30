@@ -1,0 +1,117 @@
+{
+ "note": "What a Terminal of the Wolf train may offer, set up, fetch and start (docs/WOLF.md). tools/fork/fork_release.py bake --train wolf copies this file to terminal/strata_control/train_policy.json in the build's checkout; terminal/strata_control/train_policy.py reads it there. A Terminal with no such file has no policy. Every family names the sizes the train offers (\"sizes\") and the builds of the family's own modules it leaves out (\"sizes_left_out\", a few words per build); the bake and the policy's self-test compare the two sides with the family modules' own build tables, so a build upstream adds is offered nowhere until it is ruled on here. To add a family, add an entry here and its shape in wolf.json.",
+ "train": "wolf",
+ "title": "Wolf",
+ "families": [
+  {
+   "id": "inkling-2-mini",
+   "title": "Inkling-2-Mini",
+   "maker": "Thinking Machines",
+   "shape": "inkling2",
+   "arch": ["inkling2_loop"],
+   "programs": ["strata-inkling"],
+   "repos": [
+    "strata-engine/Inkling-2-Mini-Strata",
+    "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
+    "unsloth/Inkling-2-Mini-GGUF",
+    "thinkingmachines/Inkling-2-Mini",
+    "strata-engine/Inkling-2-Mini-DFlash2",
+    "incoai/Inkling-2-Mini-DFlash2"
+   ],
+   "sizes": ["SQ-20", "SQ-15", "SQ-10", "GSQ-RCO-IQ3_S", "UD-Q4_K_XL"],
+   "sizes_left_out": {},
+   "repos_note": "The last two hold the model's DFlash 2 drafter (dflash2.safetensors), included by the owner's ruling of 2026-12-19: incoai/Inkling-2-Mini-DFlash2 is the original, published by Inco AI, Inc. (a US company) with thinkingmachines/Inkling-2-Mini named as its base model, and strata-engine/Inkling-2-Mini-DFlash2 is upstream's re-quantised copy of it. Only these two: every other repository of incoai and of strata-engine stays refused unless it is listed here. Take the two out and the drafter is neither fetched nor asked for; the code does not change."
+  },
+  {
+   "id": "nemochonk",
+   "title": "NemoChonk-Nano-95B-A7B",
+   "maker": "Mistral AI",
+   "shape": "nemochonk",
+   "arch": ["nemochonk"],
+   "programs": ["strata-nemochonk", "strata-nemochonk-metal"],
+   "repos": [
+    "strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata",
+    "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+    "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF"
+   ],
+   "sizes": ["GSQ-RCO-IQ3_S", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ2_S", "GSQ-RCO-IQ2_XS", "GSQ-RCO-IQ2_XXS", "Ultra", "Compact"],
+   "sizes_left_out": {
+    "CHiPS-Ultra": "a third party's packs of this family; the maker is not on the owner's list",
+    "CHiPS-Compact": "a third party's packs of this family; the maker is not on the owner's list"
+   }
+  },
+  {
+   "id": "cascade-3",
+   "title": "Nemotron-Labs-Cascade-3-30B-A3B",
+   "maker": "NVIDIA",
+   "shape": "cascade3",
+   "arch": ["nemotron_h_moe"],
+   "programs": ["strata-cascade3"],
+   "repos": [
+    "nvidia/Nemotron-Labs-Cascade-3-30B-A3B",
+    "kingdonb/Nemotron-Labs-Cascade-3-30B-A3B-Q4G32-Strata"
+   ],
+   "sizes": ["Q4G32"],
+   "sizes_left_out": {}
+  },
+  {
+   "id": "glimmer",
+   "title": "Meta Muse-Glimmer 1.5 30B",
+   "maker": "Meta Superintelligence Labs",
+   "shape": "glimmer",
+   "arch": ["muse-glimmer"],
+   "programs": ["strata-glimmer"],
+   "repos": [
+    "ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF",
+    "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+    "meta-models/Muse-Glimmer-1.5-30B-GGUF"
+   ],
+   "sizes": ["GSQ-RCO-IQ2_XS", "GSQ-RCO-IQ2_S", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S", "NVFP4", "UD-Q4_K_XL", "UD-IQ4_XS", "UD-Q5_K_XL", "UD-Q6_K_XL", "Q8_0", "BF16", "INT4-Q4_K",
+             "UD-Q5_K_L", "UD-Q5_K_M", "UD-Q3_K_XL", "UD-IQ3_M", "UD-IQ3_XXS", "UD-Q2_K_XL", "UD-IQ2_M", "UD-IQ2_XS", "UD-IQ2_XXS"],
+   "sizes_left_out": {
+    "GSQ-RCO-CHiPS-IQ2_XS": "a third party's packs of this family; the maker is not on the owner's list",
+    "GSQ-RCO-CHiPS-IQ2_S": "a third party's packs of this family; the maker is not on the owner's list",
+    "GSQ-RCO-CHiPS-IQ3_XXS": "a third party's packs of this family; the maker is not on the owner's list",
+    "GSQ-RCO-CHiPS-IQ3_S": "a third party's packs of this family; the maker is not on the owner's list",
+    "CHiPS-NVFP4": "a third party's packs of this family; the maker is not on the owner's list",
+    "CHiPS-UD-Q4_K_XL": "a third party's packs of this family; the maker is not on the owner's list",
+    "CHiPS-UD-IQ4_XS": "a third party's packs of this family; the maker is not on the owner's list",
+    "CHiPS-UD-Q5_K_XL": "a third party's packs of this family; the maker is not on the owner's list",
+    "CHiPS-UD-Q6_K_XL": "a third party's packs of this family; the maker is not on the owner's list",
+    "CHiPS-Q8_0": "a third party's packs of this family; the maker is not on the owner's list",
+    "CHiPS-BF16": "a third party's packs of this family; the maker is not on the owner's list",
+    "CHiPS-UD-Q5_K_L": "a third party's packs of this family; the maker is not on the owner's list",
+    "CHiPS-UD-Q5_K_M": "a third party's packs of this family; the maker is not on the owner's list",
+    "CHiPS-UD-Q3_K_XL": "a third party's packs of this family; the maker is not on the owner's list",
+    "CHiPS-UD-IQ3_M": "a third party's packs of this family; the maker is not on the owner's list",
+    "CHiPS-UD-IQ3_XXS": "a third party's packs of this family; the maker is not on the owner's list",
+    "CHiPS-UD-Q2_K_XL": "a third party's packs of this family; the maker is not on the owner's list",
+    "CHiPS-UD-IQ2_M": "a third party's packs of this family; the maker is not on the owner's list",
+    "CHiPS-UD-IQ2_XS": "a third party's packs of this family; the maker is not on the owner's list",
+    "CHiPS-UD-IQ2_XXS": "a third party's packs of this family; the maker is not on the owner's list"
+   }
+  }
+ ],
+ "recommend": ["inkling-2-mini", "nemochonk", "cascade-3", "glimmer"],
+ "excluded": ["qwen", "swift", "coder", "unsloth", "gyro", "nvfp4", "qwen36", "ornith", "qwen4-35b-a3b", "hy4-flash", "ling-3.2-air", "deepseek41", "qwen-image"],
+ "excluded_note": "ornith is in this list because Ornith is derived from Qwen (the owner's ruling of 2026-12-19).",
+ "not_named": ["Qwen", "Hy4", "HY-4", "Hunyuan", "Ling-3", "DeepSeek", "Ornith", "Swift 1.5", "Swift-1.5", "the Coder", "Kujirachan", "Abliterated"],
+ "not_named_note": "The models the train leaves out, as people write their names, and the maker of the third-party packs the train leaves out (Kujirachan) with the packs' own word (Abliterated). For wording only: the words the MCP server gives an assistant (its instructions and its tools' descriptions) hold none of them, and the self-test checks that. Nothing is allowed or refused by this list, and a refusal that echoes the name a person typed is fine.",
+ "start_excluded": "refuse",
+ "network": {
+  "mode": "enforce",
+  "denied_hosts": ["modelscope.cn", "www.modelscope.cn", "modelscope.ai", "www.modelscope.ai"],
+  "release_repositories": ["Niko1221/Strata", "kingdonb/Strata"],
+  "release_assets": [
+   "^strata-feed(-[a-z0-9_-]+)?\\.json(\\.sig)?$",
+   "^install-manifest\\.txt$",
+   "^install\\.(sh|ps1)$",
+   "^test-trust\\.json$",
+   "^strata-(control|terminal)-",
+   "^strata-inkling-",
+   "^strata-nemochonk-",
+   "^strata-cascade3-",
+   "^strata-glimmer-"
+  ]
+ }
+}
