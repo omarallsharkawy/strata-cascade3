@@ -277,12 +277,18 @@ __global__ void c3_df2_gqa_attn_kernel(const float* __restrict__ q,
         __syncthreads();
 
         const float sc = s_reduce[0];
-        const float m_new = fmaxf(m, sc);
-        const float corr = expf(m - m_new);
-        const float p = expf(sc - m_new);
-        l = l * corr + p;
-        acc = acc * corr + p * vv;
-        m = m_new;
+        if (l == 0.0f) {
+            m = sc;
+            l = 1.0f;
+            acc = vv;
+        } else {
+            const float m_new = fmaxf(m, sc);
+            const float corr = expf(m - m_new);
+            const float p = expf(sc - m_new);
+            l = l * corr + p;
+            acc = acc * corr + p * vv;
+            m = m_new;
+        }
     }
 
     out[(static_cast<size_t>(r) * NH + qh) * HD + d] = (l > 0.0f) ? (acc / l) : 0.0f;

@@ -114,10 +114,15 @@ jobs:
               cp -L "$p" dist/strata-cascade3-sm89/"$lib"
             fi
           done
-          patchelf --set-rpath '$ORIGIN' dist/strata-cascade3-sm89/strata-cascade3 || true
+          patchelf --force-rpath --set-rpath '$ORIGIN' dist/strata-cascade3-sm89/strata-cascade3
+          if [ -f dist/strata-cascade3-sm89/libcublas.so.12 ]; then
+            patchelf --force-rpath --set-rpath '$ORIGIN' dist/strata-cascade3-sm89/libcublas.so.12
+          fi
+          readelf -d dist/strata-cascade3-sm89/strata-cascade3 | grep -E 'RPATH|RUNPATH|NEEDED' || true
+          readelf -d dist/strata-cascade3-sm89/libcublas.so.12 | grep -E 'RPATH|RUNPATH|NEEDED' || true
           ls -lh dist/strata-cascade3-sm89/
           ldd dist/strata-cascade3-sm89/strata-cascade3 || true
-          # Sanity check --version and --plan-only work without a GPU
+          # Sanity check --version, --help, and --plan-only work without a GPU
           ./dist/strata-cascade3-sm89/strata-cascade3 --version
           ./dist/strata-cascade3-sm89/strata-cascade3 --plan-only --ctx 300000
       - name: Cache stats

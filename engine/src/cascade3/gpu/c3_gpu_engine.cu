@@ -4871,6 +4871,7 @@ cudaError_t C3GpuEngine::prefill_chunk(int slot, const int* tokens, int n_tokens
                         C3_GPU_CUDA_CHECK(cudaStreamSynchronize(stream));
                     }
                     C3_GPU_CUDA_CHECK(copy_expert_h2d_(slot_base, gid, 0, stream, /*advise_cold=*/true));
+                    if (!mmap_up_ptrs_.empty()) C3_GPU_CUDA_CHECK(cudaStreamSynchronize(stream));
                 }
                 C3_GPU_CUDA_CHECK(run_expert_group(slot_base, g0, n_g, nullptr));
             }
