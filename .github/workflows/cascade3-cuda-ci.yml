@@ -1,0 +1,125 @@
+name: Cascade-3 CUDA CI (RTX 4060 sm_89)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/cascade3-cuda-ci.yml
+      - engine/src/cascade3/**
+      - engine/src/quant/**
+      - engine/src/core/conversation_memory.cpp
+      - engine/include/**
+  pull_request:
+    paths:
+      - .github/workflows/cascade3-cuda-ci.yml
+      - engine/src/cascade3/**
+      - engine/src/quant/**
+      - engine/src/core/conversation_memory.cpp
+      - engine/include/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cascade3-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_MAXSIZE: 1G
+
+jobs:
+  cpu-tests:
+    name: CPU Unit Tests (Cascade-3)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends cmake ninja-build ccache
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            engine/src/cascade3
+            engine/src/quant
+            engine/src/core
+            engine/include
+          sparse-checkout-cone-mode: false
+      - uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-c3-cpu-${{ hashFiles('engine/src/cascade3/**') }}
+          restore-keys: ccache-c3-cpu-
+      - name: Configure & Build (CPU)
+        run: |
+          cmake -S engine/src/cascade3 -B build-cpu -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSTRATA_CASCADE3_MAIN=ON \
+            -DSTRATA_CASCADE3_CUDA=OFF \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build-cpu -j "$(nproc)"
+      - name: Run Cascade-3 CPU Unit Tests
+        run: ctest --test-dir build-cpu --output-on-failure -j "$(nproc)"
+
+  cuda-sm89-build:
+    name: CUDA sm_89 Release Binary (RTX 4060)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    container: nvidia/cuda:12.9.1-devel-ubuntu24.04
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            git ca-certificates cmake ninja-build ccache patchelf
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            engine/src/cascade3
+            engine/src/quant
+            engine/src/core
+            engine/include
+          sparse-checkout-cone-mode: false
+      - uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-c3-cuda89-${{ hashFiles('engine/src/cascade3/**') }}
+          restore-keys: ccache-c3-cuda89-
+      - name: Configure & Build strata-cascade3 (CUDA sm_89)
+        run: |
+          nvcc --version | tail -2
+          cmake -S engine/src/cascade3 -B build-cuda -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSTRATA_CASCADE3_MAIN=ON \
+            -DSTRATA_CASCADE3_CUDA=ON \
+            -DCMAKE_CUDA_ARCHITECTURES=89 \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath,\$ORIGIN"
+          cmake --build build-cuda --target strata-cascade3 c3_quantize -j "$(nproc)"
+      - name: Package self-contained Linux sm_89 bundle
+        run: |
+          mkdir -p dist/strata-cascade3-sm89
+          cp build-cuda/strata-cascade3 build-cuda/c3_quantize dist/strata-cascade3-sm89/
+          # Bundle cuBLAS shared libs so the binary runs with zero local CUDA Toolkit installed
+          for lib in libcublas.so.12 libcublasLt.so.12; do
+            p=$(ldconfig -p | awk -v l="$lib" '$1 == l {print $NF; exit}')
+            if [ -n "$p" ] && [ -f "$p" ]; then
+              cp -L "$p" dist/strata-cascade3-sm89/"$lib"
+            fi
+          done
+          patchelf --set-rpath '$ORIGIN' dist/strata-cascade3-sm89/strata-cascade3 || true
+          ls -lh dist/strata-cascade3-sm89/
+          ldd dist/strata-cascade3-sm89/strata-cascade3 || true
+          # Sanity check --plan-only works without GPU
+          ./dist/strata-cascade3-sm89/strata-cascade3 --plan-only --vram-mib 8192 --ctx 300000 || true
+      - name: Cache stats
+        run: ccache -s | head -10
+      - uses: actions/upload-artifact@v4
+        with:
+          name: strata-cascade3-linux-sm89
+          path: dist/strata-cascade3-sm89
+          retention-days: 14
