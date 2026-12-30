@@ -152,8 +152,14 @@ static void test_cpu_moe_pool_q2_0_m() {
     pool_mt.start(4);
     pool_mt.run_experts(&job_mt, 1, x.data(), d_model, moe_inter, up_rb, C3CpuExpertKind::GGML_Q2_0_M);
 
+    // Also test zero-copy split mmap job (separate up & down pointers)
+    std::vector<float> out_split(d_model);
+    C3CpuExpertJob job_split{expert.data(), out_split.data(), nullptr, expert.data() + up_bytes};
+    pool_mt.run_experts(&job_split, 1, x.data(), d_model, moe_inter, up_rb, C3CpuExpertKind::GGML_Q2_0_M);
+
     for (int i = 0; i < d_model; ++i) {
         if (out_ref[i] != out_mt[i]) fail("C3CpuMoePool Q2_0_M dormant vs 4-thread not bit-exact");
+        if (out_ref[i] != out_split[i]) fail("C3CpuMoePool Q2_0_M split mmap job not bit-exact");
     }
 }
 

@@ -80,11 +80,19 @@ void c3_gpu_bridge_attach_weights(C3GpuBridge engine, const BridgeTrunkWeights& 
     tw.mamba = reinterpret_cast<const C3GpuMambaDeviceBlock*>(w.mamba);
     tw.attn = reinterpret_cast<const C3GpuAttnDeviceBlock*>(w.attn);
     tw.moe = reinterpret_cast<const C3GpuMoeDeviceBlock*>(w.moe);
+    tw.embed_host = w.embed_host;
+    tw.embed_host_ggml_type = w.embed_host_ggml_type;
+    tw.lm_head_is_q8_0 = w.lm_head_is_q8_0;
     impl(engine).attach_weights(tw);
 }
 
 uint8_t* c3_gpu_bridge_pinned_expert_bytes(C3GpuBridge engine, int gid) {
     return engine == nullptr ? nullptr : impl(engine).pinned_expert_bytes(gid);
+}
+
+bool c3_gpu_bridge_attach_mmap_experts(C3GpuBridge engine, const uint8_t* const* up_ptrs,
+                                       const uint8_t* const* down_ptrs, int count) {
+    return engine != nullptr && impl(engine).attach_mmap_experts(up_ptrs, down_ptrs, count);
 }
 
 size_t c3_gpu_bridge_expert_bytes(C3GpuBridge engine) {

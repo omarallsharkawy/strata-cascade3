@@ -97,6 +97,10 @@
 #include <string>
 #include <utility>
 #include <vector>
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace strata::cascade3::gpu {
 
@@ -2298,6 +2302,10 @@ cudaError_t C3GpuEngine::init(const C3GpuConfig& cfg, int resident_expert_slots,
                                              d_model * (size_t)E::kMoeIntermediate * 2u));
             }
         }
+        if (cfg_.compact_trunk) {
+            C3_GPU_CUDA_CHECK(alloc_dev_((void**)&d_trunk_dequant_scratch_,
+                                         (size_t)D::kInProjRows * d_model * 2u));
+        }
         return cudaSuccess;
     };
     const cudaError_t alloc_rc = alloc_all();
@@ -2349,17 +2357,48 @@ cudaError_t C3GpuEngine::init(const C3GpuConfig& cfg, int resident_expert_slots,
     }
     pinned_bytes_ += sizeof(float) * (size_t)kC3GpuVocab;
     if (total_experts_ > 0) {
-        const size_t store_bytes = c3_gpu_pinned_expert_store_bytes(
-            total_experts_, A::kDModel, E::kMoeIntermediate, cfg_.expert_dtype);
-        const cudaError_t store_rc = cudaHostAlloc((void**)&h_expert_store_, store_bytes,
-                                                   cudaHostAllocDefault);
-        if (store_rc != cudaSuccess) {
-            err = "c3 gpu engine: pinning the expert store (" + std::to_string(store_bytes) +
-                  " bytes) failed: " + cudaGetErrorString(store_rc);
-            destroy();
-            return store_rc;
+        if (cfg_.low_ram_experts) {
+            for (int i = 0; i < 2; ++i) {
+                const cudaError_t st_rc = cudaHostAlloc((void**)&h_expert_stage_[i], expert_bytes_,
+                                                        cudaHostAllocDefault);
+                if (st_rc != cudaSuccess) {
+                    err = "c3 gpu engine: pinning low-ram expert stage failed: " +
+                          std::string(cudaGetErrorString(st_rc));
+                    destroy();
+                    return st_rc;
+                }
+                pinned_bytes_ += expert_bytes_;
+            }
+        } else {
+            const size_t store_bytes = c3_gpu_pinned_expert_store_bytes(
+                total_experts_, A::kDModel, E::kMoeIntermediate, cfg_.expert_dtype);
+            const cudaError_t store_rc = cudaHostAlloc((void**)&h_expert_store_, store_bytes,
+                                                       cudaHostAllocDefault);
+            if (store_rc != cudaSuccess) {
+                err = "c3 gpu engine: pinning the expert store (" + std::to_string(store_bytes) +
+                      " bytes) failed: " + cudaGetErrorString(store_rc);
+                destroy();
+                return store_rc;
+            }
+            pinned_bytes_ += store_bytes;
         }
-        pinned_bytes_ += store_bytes;
+    }
+    if (cfg_.compact_trunk) {
+        const cudaError_t er_rc = cudaHostAlloc((void**)&h_embed_row_,
+                                                (size_t)A::kDModel * sizeof(float),
+                                                cudaHostAllocDefault);
+        const cudaError_t ec_rc = er_rc == cudaSuccess
+            ? cudaHostAlloc((void**)&h_embed_chunk_,
+                            (size_t)max_chunk_ * (size_t)A::kDModel * sizeof(float),
+                            cudaHostAllocDefault)
+            : er_rc;
+        if (ec_rc != cudaSuccess) {
+            err = "c3 gpu engine: pinning host-embed stage failed: " +
+                  std::string(cudaGetErrorString(ec_rc));
+            destroy();
+            return ec_rc;
+        }
+        pinned_bytes_ += (size_t)(1 + max_chunk_) * (size_t)A::kDModel * sizeof(float);
     }
     // The CPU-miss pool's pinned staging (one decoded x_norm row + one output row per
     // top-k slot, ~75 kB): init-allocated only when the mode is active, so a dormant
@@ -2477,7 +2516,8 @@ cudaError_t C3GpuEngine::init(const C3GpuConfig& cfg, int resident_expert_slots,
     // pre-set so a capture cannot trip a cuBLAS-internal allocation (stream capture may
     // not allocate) - and restored to the handle's default if the graphs fall back, so
     // the direct road keeps today's algorithm choices.
-    graphs_wanted_ = c3_graphs_env_enabled(std::getenv("STRATA_C3_CUDA_GRAPHS"));
+    graphs_wanted_ = c3_graphs_env_enabled(std::getenv("STRATA_C3_CUDA_GRAPHS")) &&
+                     !cfg_.compact_trunk;
     graphs_live_ = graphs_wanted_;
     // The segment plan, from the block pattern once: segment seg runs blocks
     // [seg_first_block_[seg], seg_moe_block_[seg]] and closes with the seg-th MoE's
@@ -2703,6 +2743,26 @@ void C3GpuEngine::destroy() {
         cudaFreeHost(h_expert_store_);
         h_expert_store_ = nullptr;
     }
+    for (int i = 0; i < 2; ++i) {
+        if (h_expert_stage_[i] != nullptr) {
+            cudaFreeHost(h_expert_stage_[i]);
+            h_expert_stage_[i] = nullptr;
+        }
+    }
+    if (d_trunk_dequant_scratch_ != nullptr) {
+        cudaFree(d_trunk_dequant_scratch_);
+        d_trunk_dequant_scratch_ = nullptr;
+    }
+    if (h_embed_row_ != nullptr) {
+        cudaFreeHost(h_embed_row_);
+        h_embed_row_ = nullptr;
+    }
+    if (h_embed_chunk_ != nullptr) {
+        cudaFreeHost(h_embed_chunk_);
+        h_embed_chunk_ = nullptr;
+    }
+    mmap_up_ptrs_.clear();
+    mmap_down_ptrs_.clear();
     if (h_x_norm_ != nullptr) {
         cudaFreeHost(h_x_norm_);
         h_x_norm_ = nullptr;
@@ -2744,13 +2804,121 @@ void C3GpuEngine::destroy() {
 }
 
 uint8_t* C3GpuEngine::pinned_expert_bytes(int gid) {
-    if (!inited_ || gid < 0 || gid >= total_experts_) return nullptr;
+    if (!inited_ || h_expert_store_ == nullptr || gid < 0 || gid >= total_experts_) return nullptr;
     return h_expert_store_ + (size_t)gid * expert_bytes_;
 }
 
 const uint8_t* C3GpuEngine::pinned_expert_bytes(int gid) const {
-    if (!inited_ || gid < 0 || gid >= total_experts_) return nullptr;
+    if (!inited_ || h_expert_store_ == nullptr || gid < 0 || gid >= total_experts_) return nullptr;
     return h_expert_store_ + (size_t)gid * expert_bytes_;
+}
+
+bool C3GpuEngine::attach_mmap_experts(const uint8_t* const* up_ptrs,
+                                      const uint8_t* const* down_ptrs, int count) {
+    if (!inited_ || !cfg_.low_ram_experts || up_ptrs == nullptr || down_ptrs == nullptr ||
+        count != total_experts_)
+        return false;
+    mmap_up_ptrs_.assign(up_ptrs, up_ptrs + count);
+    mmap_down_ptrs_.assign(down_ptrs, down_ptrs + count);
+    return true;
+}
+
+static void c3_madvise_dontneed_range(const uint8_t* ptr, size_t len) {
+#if !defined(_WIN32)
+    if (ptr == nullptr || len == 0) return;
+    static const size_t ps = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+    if (ps == 0) return;
+    const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
+    const uintptr_t start = (p + ps - 1u) & ~(ps - 1u);
+    const uintptr_t end = (p + len) & ~(ps - 1u);
+    if (end > start) {
+        (void)::madvise(reinterpret_cast<void*>(start), static_cast<size_t>(end - start),
+                        MADV_DONTNEED);
+    }
+#else
+    (void)ptr;
+    (void)len;
+#endif
+}
+
+cudaError_t C3GpuEngine::copy_expert_h2d_(void* dev_dst, int gid, int stage_idx,
+                                          cudaStream_t stream, bool advise_cold) {
+    if (!mmap_up_ptrs_.empty()) {
+        uint8_t* st = h_expert_stage_[stage_idx & 1];
+        const size_t down_bytes = expert_bytes_ - expert_up_bytes_;
+        std::memcpy(st, mmap_up_ptrs_[(size_t)gid], expert_up_bytes_);
+        std::memcpy(st + expert_up_bytes_, mmap_down_ptrs_[(size_t)gid], down_bytes);
+        C3_GPU_CUDA_CHECK(cudaMemcpyAsync(dev_dst, st, expert_bytes_, cudaMemcpyHostToDevice, stream));
+        if (advise_cold) {
+            c3_madvise_dontneed_range(mmap_up_ptrs_[(size_t)gid], expert_up_bytes_);
+            c3_madvise_dontneed_range(mmap_down_ptrs_[(size_t)gid], down_bytes);
+        }
+        return cudaSuccess;
+    }
+    return cudaMemcpyAsync(dev_dst, h_expert_store_ + (size_t)gid * expert_bytes_, expert_bytes_,
+                           cudaMemcpyHostToDevice, stream);
+}
+
+cudaError_t C3GpuEngine::trunk_gemv_(const void* weight, bool is_iq4_nl,
+                                     const __nv_bfloat16* d_x_bf16, const float* d_x_f32,
+                                     float* d_out, int rows, int cols, cudaStream_t stream) {
+    if (is_iq4_nl) {
+        return quant::c3_ggml_iq4_nl_cuda_gemv(static_cast<const uint8_t*>(weight), d_x_f32,
+                                               d_out, cols, rows, stream);
+    }
+    return c3_gpu_cublas_rc(blas_.gemv_bf16(static_cast<const __nv_bfloat16*>(weight), d_x_bf16,
+                                            d_out, rows, cols, stream));
+}
+
+cudaError_t C3GpuEngine::trunk_gemm_(const void* weight, bool is_iq4_nl,
+                                     const __nv_bfloat16* d_x_bf16, float* d_out, int rows,
+                                     int cols, int n_tokens, cudaStream_t stream) {
+    if (is_iq4_nl) {
+        C3_GPU_CUDA_CHECK(quant::c3_ggml_iq4_nl_cuda_dequant_bf16(
+            static_cast<const uint8_t*>(weight), d_trunk_dequant_scratch_, cols, rows, stream));
+        return c3_gpu_cublas_rc(
+            blas_.gemm_bf16(d_trunk_dequant_scratch_, d_x_bf16, d_out, rows, cols, n_tokens, stream));
+    }
+    return c3_gpu_cublas_rc(blas_.gemm_bf16(static_cast<const __nv_bfloat16*>(weight), d_x_bf16,
+                                            d_out, rows, cols, n_tokens, stream));
+}
+
+cudaError_t C3GpuEngine::lm_head_gemv_(cudaStream_t stream) {
+    const int d_model = C3AttnDims::kDModel;
+    if (weights_.lm_head_is_q8_0 != 0) {
+        return quant::c3_ggml_q8_0_cuda_gemv(reinterpret_cast<const uint8_t*>(weights_.lm_head),
+                                             d_x_norm_, d_logits_, d_model, kC3GpuVocab, stream);
+    }
+    return c3_gpu_cublas_rc(
+        blas_.gemv_bf16(weights_.lm_head, d_x_bf16_, d_logits_, kC3GpuVocab, d_model, stream));
+}
+
+cudaError_t C3GpuEngine::load_host_embed_decode_(int token, cudaStream_t stream) {
+    const int d_model = C3AttnDims::kDModel;
+    const size_t rb = quant::c3_ggml_type_row_bytes(weights_.embed_host_ggml_type, d_model);
+    if (rb == 0 || token < 0 || token >= kC3GpuVocab || h_embed_row_ == nullptr)
+        return cudaErrorInvalidValue;
+    quant::c3_ggml_dequant_row(weights_.embed_host_ggml_type,
+                               weights_.embed_host + static_cast<size_t>(token) * rb, d_model,
+                               h_embed_row_);
+    return cudaMemcpyAsync(d_x_, h_embed_row_, sizeof(float) * (size_t)d_model,
+                           cudaMemcpyHostToDevice, stream);
+}
+
+cudaError_t C3GpuEngine::load_host_embed_chunk_(const int* tokens, int C, cudaStream_t stream) {
+    const int d_model = C3AttnDims::kDModel;
+    const size_t rb = quant::c3_ggml_type_row_bytes(weights_.embed_host_ggml_type, d_model);
+    if (rb == 0 || h_embed_chunk_ == nullptr) return cudaErrorInvalidValue;
+    for (int t = 0; t < C; ++t) {
+        const int tok = tokens[t];
+        if (tok < 0 || tok >= kC3GpuVocab) return cudaErrorInvalidValue;
+        quant::c3_ggml_dequant_row(weights_.embed_host_ggml_type,
+                                   weights_.embed_host + static_cast<size_t>(tok) * rb, d_model,
+                                   h_embed_chunk_ + static_cast<size_t>(t) * (size_t)d_model);
+    }
+    return cudaMemcpyAsync(d_x_chunk_, h_embed_chunk_,
+                           sizeof(float) * (size_t)C * (size_t)d_model, cudaMemcpyHostToDevice,
+                           stream);
 }
 
 cudaError_t C3GpuEngine::preload_expert_vram(int gid, cudaStream_t stream) {
@@ -2765,9 +2933,8 @@ cudaError_t C3GpuEngine::preload_expert_vram(int gid, cudaStream_t stream) {
     }
     ++perf_.expert_misses;
     perf_.h2d_bytes += expert_bytes_;
-    C3_GPU_CUDA_CHECK(cudaMemcpyAsync(d_expert_pool_ + (size_t)acq.slot * expert_bytes_,
-                                      h_expert_store_ + (size_t)gid * expert_bytes_, expert_bytes_,
-                                      cudaMemcpyHostToDevice, stream));
+    C3_GPU_CUDA_CHECK(copy_expert_h2d_(d_expert_pool_ + (size_t)acq.slot * expert_bytes_, gid, 0,
+                                       stream, /*advise_cold=*/true));
     return cudaStreamSynchronize(stream);
 }
 
@@ -3388,33 +3555,35 @@ cudaError_t C3GpuEngine::run_expert_section_(int slot, int moe_idx, cudaStream_t
     };
     // The shared expert: always on, no routing weight.
     auto run_shared_expert = [&]() -> cudaError_t {
-        C3_GPU_CUDA_CHECK(c3_gpu_cublas_rc(blas_.gemv_bf16(
-            eb.shared_up, d_x_bf16_, d_moe_h_, E::kSharedIntermediate, d_model, stream)));
-        C3_GPU_CUDA_CHECK(c3_gpu_launch_squ_relu_bf16(d_moe_h_, d_moe_h_bf16_,
-                                                      E::kSharedIntermediate, stream));
-        C3_GPU_CUDA_CHECK(c3_gpu_cublas_rc(blas_.gemv_bf16(
-            eb.shared_down, d_moe_h_bf16_, d_moe_shared_, d_model, E::kSharedIntermediate,
-            stream)));
+        const bool up_iq4 = (eb.quant_flags & kC3TrunkMoeShUpIQ4NL) != 0;
+        const bool dn_iq4 = (eb.quant_flags & kC3TrunkMoeShDownIQ4NL) != 0;
+        C3_GPU_CUDA_CHECK(trunk_gemv_(eb.shared_up, up_iq4, d_x_bf16_, d_x_norm_, d_moe_h_,
+                                      E::kSharedIntermediate, d_model, stream));
+        if (dn_iq4) {
+            C3_GPU_CUDA_CHECK(c3_moe_cuda_squ_relu(d_moe_h_, E::kSharedIntermediate, stream));
+            C3_GPU_CUDA_CHECK(trunk_gemv_(eb.shared_down, true, nullptr, d_moe_h_, d_moe_shared_,
+                                          d_model, E::kSharedIntermediate, stream));
+        } else {
+            C3_GPU_CUDA_CHECK(c3_gpu_launch_squ_relu_bf16(d_moe_h_, d_moe_h_bf16_,
+                                                          E::kSharedIntermediate, stream));
+            C3_GPU_CUDA_CHECK(trunk_gemv_(eb.shared_down, false, d_moe_h_bf16_, d_moe_h_,
+                                          d_moe_shared_, d_model, E::kSharedIntermediate, stream));
+        }
         return cudaSuccess;
     };
     if (lru_.capacity() < E::kTopK) {
-        // A pool shallower than the token's top-k cannot seat this step's experts
-        // apart: the old inline path, each miss copying on the caller's stream right
-        // before its pair, so the stream order serializes every reseat behind the
-        // reads it replaces.
         for (int k = 0; k < E::kTopK; ++k) {
             const int gid = expert_gid(moe_idx, h_stage_[k]);
             const C3GpuExpertLru::Acquired acq = lru_.acquire(gid);
-            if (acq.slot < 0) return cudaErrorInvalidValue;  // every slot pinned: a caller bug
+            if (acq.slot < 0) return cudaErrorInvalidValue;
             uint8_t* slot_base = d_expert_pool_ + (size_t)acq.slot * expert_bytes_;
             if (acq.hit) {
                 ++perf_.expert_hits;
             } else {
                 ++perf_.expert_misses;
                 perf_.h2d_bytes += expert_bytes_;
-                C3_GPU_CUDA_CHECK(cudaMemcpyAsync(slot_base,
-                                                  h_expert_store_ + (size_t)gid * expert_bytes_,
-                                                  expert_bytes_, cudaMemcpyHostToDevice, stream));
+                if (!mmap_up_ptrs_.empty()) C3_GPU_CUDA_CHECK(cudaStreamSynchronize(stream));
+                C3_GPU_CUDA_CHECK(copy_expert_h2d_(slot_base, gid, 0, stream, /*advise_cold=*/true));
             }
             C3_GPU_CUDA_CHECK(run_expert_k(slot_base, k));
         }
@@ -3454,8 +3623,14 @@ cudaError_t C3GpuEngine::run_expert_section_(int slot, int moe_idx, cudaStream_t
                 // piggybacked x_norm row; the routing-weight multiply stays with the
                 // combine kernel below, like every GPU row's.
                 cpu_miss_k[n_cpu] = k;
-                cpu_jobs[n_cpu].expert =
-                    h_expert_store_ + (size_t)gids[k] * expert_bytes_;
+                if (!mmap_up_ptrs_.empty()) {
+                    cpu_jobs[n_cpu].expert = mmap_up_ptrs_[(size_t)gids[k]];
+                    cpu_jobs[n_cpu].down = mmap_down_ptrs_[(size_t)gids[k]];
+                } else {
+                    cpu_jobs[n_cpu].expert =
+                        h_expert_store_ + (size_t)gids[k] * expert_bytes_;
+                    cpu_jobs[n_cpu].down = nullptr;
+                }
                 cpu_jobs[n_cpu].out = h_cpu_moe_out_ + (size_t)k * (size_t)d_model;
                 ++n_cpu;
                 ++perf_.expert_misses;
@@ -3506,10 +3681,9 @@ cudaError_t C3GpuEngine::run_expert_section_(int slot, int moe_idx, cudaStream_t
                 test_fail_miss_copy_ = false;
                 return cudaErrorInvalidValue;
             }
-            C3_GPU_CUDA_CHECK(cudaMemcpyAsync(
-                d_expert_pool_ + (size_t)miss_slot[m] * expert_bytes_,
-                h_expert_store_ + (size_t)gids[miss_k[m]] * expert_bytes_,
-                expert_bytes_, cudaMemcpyHostToDevice, h2d_stream_));
+            C3_GPU_CUDA_CHECK(copy_expert_h2d_(
+                d_expert_pool_ + (size_t)miss_slot[m] * expert_bytes_, gids[miss_k[m]], m & 1,
+                h2d_stream_, /*advise_cold=*/true));
             C3_GPU_CUDA_CHECK(cudaEventRecord(ev_copy_done_[m & 1], h2d_stream_));
         }
         // The resident hits need no copy.  The Q4G32 experts run as TWO batched
@@ -3585,10 +3759,11 @@ cudaError_t C3GpuEngine::run_expert_section_(int slot, int moe_idx, cudaStream_t
             C3_GPU_CUDA_CHECK(run_expert_k(
                 d_expert_pool_ + (size_t)miss_slot[m] * expert_bytes_, k));
             if (m + 2 < n_miss) {
-                C3_GPU_CUDA_CHECK(cudaMemcpyAsync(
+                if (!mmap_up_ptrs_.empty())
+                    C3_GPU_CUDA_CHECK(cudaEventSynchronize(ev_copy_done_[m & 1]));
+                C3_GPU_CUDA_CHECK(copy_expert_h2d_(
                     d_expert_pool_ + (size_t)miss_slot[m + 2] * expert_bytes_,
-                    h_expert_store_ + (size_t)gids[miss_k[m + 2]] * expert_bytes_,
-                    expert_bytes_, cudaMemcpyHostToDevice, h2d_stream_));
+                    gids[miss_k[m + 2]], m & 1, h2d_stream_, /*advise_cold=*/true));
                 C3_GPU_CUDA_CHECK(cudaEventRecord(ev_copy_done_[m & 1], h2d_stream_));
             }
         }
@@ -3627,7 +3802,9 @@ cudaError_t C3GpuEngine::enqueue_segment_(int slot, int seg, int pos, int token,
         // road gathers it from the device scalar block (c3_gpu_embed_gather_kernel reads
         // token ids from memory); BF16 -> FP32 is elementwise exact, so the row's bits
         // equal the direct road's bf16_to_f32 copy of the same weights.
-        if (scal != nullptr)
+        if (weights_.embed_host != nullptr)
+            C3_GPU_CUDA_CHECK(load_host_embed_decode_(token, stream));
+        else if (scal != nullptr)
             C3_GPU_CUDA_CHECK(c3_gpu_launch_embed_gather(weights_.embed, &scal->tok_id, d_x_,
                                                          d_model, 1, stream));
         else
@@ -3644,16 +3821,9 @@ cudaError_t C3GpuEngine::enqueue_segment_(int slot, int seg, int pos, int token,
     for (int bi = seg_first_block_[(size_t)seg]; bi <= seg_moe_block_[(size_t)seg]; ++bi) {
         const BlockKind kind = cfg_.block_kinds[(size_t)bi];
         const float* norm_w = weights_.block_norms + (size_t)bi * (size_t)d_model;
-        // The fused pre-norm: every block after the first folds its predecessor's residual
-        // add (d_m_out_) in, and the kernel writes both norm outputs - the FP32 d_x_norm_
-        // the Q4G32 routed GEMVs read, the BF16 d_x_bf16_ the cuBLAS projections read - so
-        // the per-branch f32_to_bf16 staging launches below are gone.  d_x_ keeps the
-        // updated stream in place (debug_read_hidden's contract).
         C3_GPU_CUDA_CHECK(c3_gpu_launch_rmsnorm_dual(
             d_x_, bi == 0 ? nullptr : d_m_out_, norm_w, d_x_norm_, d_x_bf16_, d_model,
             C3Mamba2Dims::kRmsEps, stream));
-        // The parity block capture: after block bi >= 1's fused pre-norm, d_x_ holds the
-        // residual stream after block bi - 1's output (the fold's in-place write).
         if (blk_cap_ != nullptr && scal == nullptr && bi >= 1)
             C3_GPU_CUDA_CHECK(capture_block_rows_(bi, d_x_, stream));
         switch (kind) {
@@ -3667,8 +3837,8 @@ cudaError_t C3GpuEngine::enqueue_segment_(int slot, int seg, int pos, int token,
             float* y = decay + D::kDt;               // [4096]
             float* conv_state = conv_state_(slot, m_i);
             float* ssm_state = ssm_state_(slot, m_i);
-            C3_GPU_CUDA_CHECK(c3_gpu_cublas_rc(
-                blas_.gemv_bf16(mb.in_proj, d_x_bf16_, ip, D::kInProjRows, d_model, stream)));
+            C3_GPU_CUDA_CHECK(trunk_gemv_(mb.in_proj, (mb.quant_flags & kC3TrunkMambaInProjIQ4NL) != 0,
+                                          d_x_bf16_, d_x_norm_, ip, D::kInProjRows, d_model, stream));
             c3_mamba2_conv_decode_kernel<<<dim3((unsigned)((D::kXBC + 255) / 256)), dim3(256), 0, stream>>>(
                 mb.conv_weight, mb.conv_bias, ip + D::kDInner, conv_out, conv_state);
             C3_GPU_CUDA_CHECK(cudaGetLastError());
@@ -3681,19 +3851,25 @@ cudaError_t C3GpuEngine::enqueue_segment_(int slot, int seg, int pos, int token,
                                           dim3((unsigned)D::kNormGroup), 0, stream>>>(
                 ip, mb.norm_weight, y, d_vec_bf16_, D::kRmsEps);
             C3_GPU_CUDA_CHECK(cudaGetLastError());
-            C3_GPU_CUDA_CHECK(c3_gpu_cublas_rc(
-                blas_.gemv_bf16(mb.out_proj, d_vec_bf16_, d_m_out_, d_model, D::kDInner, stream)));
+            if ((mb.quant_flags & kC3TrunkMambaOutProjIQ4NL) != 0) {
+                C3_GPU_CUDA_CHECK(c3_gpu_launch_bf16_to_f32(d_vec_bf16_, ip, D::kDInner, stream));
+                C3_GPU_CUDA_CHECK(trunk_gemv_(mb.out_proj, true, nullptr, ip, d_m_out_, d_model,
+                                              D::kDInner, stream));
+            } else {
+                C3_GPU_CUDA_CHECK(trunk_gemv_(mb.out_proj, false, d_vec_bf16_, nullptr, d_m_out_,
+                                              d_model, D::kDInner, stream));
+            }
             break;
         }
         case BlockKind::ATTENTION: {
             const int a_i = blk_a_idx_[(size_t)bi];
             const C3GpuAttnDeviceBlock& ab = weights_.attn[a_i];
-            C3_GPU_CUDA_CHECK(c3_gpu_cublas_rc(
-                blas_.gemv_bf16(ab.wq, d_x_bf16_, d_attn_q_, A::kQDim, d_model, stream)));
-            C3_GPU_CUDA_CHECK(c3_gpu_cublas_rc(
-                blas_.gemv_bf16(ab.wk, d_x_bf16_, d_attn_k_, A::kKVDim, d_model, stream)));
-            C3_GPU_CUDA_CHECK(c3_gpu_cublas_rc(
-                blas_.gemv_bf16(ab.wv, d_x_bf16_, d_attn_v_, A::kKVDim, d_model, stream)));
+            C3_GPU_CUDA_CHECK(trunk_gemv_(ab.wq, (ab.quant_flags & kC3TrunkAttnWqIQ4NL) != 0,
+                                          d_x_bf16_, d_x_norm_, d_attn_q_, A::kQDim, d_model, stream));
+            C3_GPU_CUDA_CHECK(trunk_gemv_(ab.wk, (ab.quant_flags & kC3TrunkAttnWkIQ4NL) != 0,
+                                          d_x_bf16_, d_x_norm_, d_attn_k_, A::kKVDim, d_model, stream));
+            C3_GPU_CUDA_CHECK(trunk_gemv_(ab.wv, (ab.quant_flags & kC3TrunkAttnWvIQ4NL) != 0,
+                                          d_x_bf16_, d_x_norm_, d_attn_v_, A::kKVDim, d_model, stream));
             const int layer = a_i;
             const bool kv_q = cfg_.kv_dtype != C3KvDtype::BF16;
             if (kv_q) {  // the quantized planes: the per-row Q8/FP8 append
@@ -3792,9 +3968,14 @@ cudaError_t C3GpuEngine::enqueue_segment_(int slot, int seg, int pos, int token,
                 else
                     C3_GPU_CUDA_CHECK(c3_attn_decode_launch(aa, stream));
             }
-            C3_GPU_CUDA_CHECK(c3_gpu_launch_f32_to_bf16(d_attn_heads_, d_vec_bf16_, A::kQDim, stream));
-            C3_GPU_CUDA_CHECK(c3_gpu_cublas_rc(
-                blas_.gemv_bf16(ab.wo, d_vec_bf16_, d_m_out_, d_model, A::kQDim, stream)));
+            if ((ab.quant_flags & kC3TrunkAttnWoIQ4NL) != 0) {
+                C3_GPU_CUDA_CHECK(trunk_gemv_(ab.wo, true, nullptr, d_attn_heads_, d_m_out_,
+                                              d_model, A::kQDim, stream));
+            } else {
+                C3_GPU_CUDA_CHECK(c3_gpu_launch_f32_to_bf16(d_attn_heads_, d_vec_bf16_, A::kQDim, stream));
+                C3_GPU_CUDA_CHECK(trunk_gemv_(ab.wo, false, d_vec_bf16_, nullptr, d_m_out_,
+                                              d_model, A::kQDim, stream));
+            }
             break;
         }
         case BlockKind::MOE: {
@@ -3862,8 +4043,7 @@ cudaError_t C3GpuEngine::enqueue_tail_(int tail_idx, cudaStream_t stream) {
                                                  d_x_bf16_, d_model, C3Mamba2Dims::kRmsEps, stream));
     // The parity block capture's point 52: d_x_ holds the folded residual stream.
     C3_GPU_CUDA_CHECK(capture_block_rows_(52, d_x_, stream));
-    C3_GPU_CUDA_CHECK(c3_gpu_cublas_rc(
-        blas_.gemv_bf16(weights_.lm_head, d_x_bf16_, d_logits_, kC3GpuVocab, d_model, stream)));
+    C3_GPU_CUDA_CHECK(lm_head_gemv_(stream));
     if (tail_idx == 2) {
         // The sampled path: the whole row comes back (512 KiB into the pinned stage), the
         // argmax kernels are skipped - the caller reads host_logits() and samples on the
@@ -4014,7 +4194,8 @@ cudaError_t C3GpuEngine::decode_step_impl_(int slot, int token, int* out_token, 
     // The tier gate: grows the KV tier when the slot is about to pass it (elastic), or
     // errors when the slot is full past the ceiling (the today shape's check).
     C3_GPU_CUDA_CHECK(ensure_kv_capacity_(slot, 1, stream));
-    if (weights_.embed == nullptr || weights_.block_norms == nullptr ||
+    if ((weights_.embed == nullptr && weights_.embed_host == nullptr) ||
+        weights_.block_norms == nullptr ||
         weights_.final_norm == nullptr || weights_.lm_head == nullptr)
         return cudaErrorInvalidValue;
     if ((n_mamba_ > 0 && weights_.mamba == nullptr) || (n_attn_ > 0 && weights_.attn == nullptr) ||
@@ -4210,7 +4391,8 @@ cudaError_t C3GpuEngine::prefill_chunk(int slot, const int* tokens, int n_tokens
     // chunk would pass it, and errors when the chunk would pass the ceiling (the today
     // shape's check, now inside the gate).
     C3_GPU_CUDA_CHECK(ensure_kv_capacity_(slot, n_tokens, stream));
-    if (weights_.embed == nullptr || weights_.block_norms == nullptr ||
+    if ((weights_.embed == nullptr && weights_.embed_host == nullptr) ||
+        weights_.block_norms == nullptr ||
         weights_.final_norm == nullptr || weights_.lm_head == nullptr)
         return cudaErrorInvalidValue;
     if ((n_mamba_ > 0 && weights_.mamba == nullptr) || (n_attn_ > 0 && weights_.attn == nullptr) ||
@@ -4230,23 +4412,26 @@ cudaError_t C3GpuEngine::prefill_chunk(int slot, const int* tokens, int n_tokens
     int* h_perm_inv = h_perm + mc * (size_t)E::kTopK;      // perm_inv[t*top_k + k] = p
     int* h_light_perm = h_perm_inv + mc * (size_t)E::kTopK;  // the light slots' compacted perm
     std::memcpy(h_toks, tokens, sizeof(int) * (size_t)C);
-    C3_GPU_CUDA_CHECK(cudaMemcpyAsync(d_tok_chunk_, h_toks, sizeof(int) * (size_t)C,
-                                      cudaMemcpyHostToDevice, stream));
-    C3_GPU_CUDA_CHECK(c3_gpu_launch_embed_gather(weights_.embed, d_tok_chunk_, d_x_chunk_, d_model,
-                                                 C, stream));
+    if (weights_.embed_host != nullptr) {
+        C3_GPU_CUDA_CHECK(load_host_embed_chunk_(tokens, C, stream));
+    } else {
+        C3_GPU_CUDA_CHECK(cudaMemcpyAsync(d_tok_chunk_, h_toks, sizeof(int) * (size_t)C,
+                                          cudaMemcpyHostToDevice, stream));
+        C3_GPU_CUDA_CHECK(c3_gpu_launch_embed_gather(weights_.embed, d_tok_chunk_, d_x_chunk_,
+                                                     d_model, C, stream));
+    }
     // The parity block capture's point 0: the trunk's input rows (the chunk's embeddings).
     C3_GPU_CUDA_CHECK(capture_block_rows_(0, d_x_chunk_, stream));
 
-    // The host-side routing scratch: one MoE block's buckets, cleared per block.
-    std::vector<int> group_of;    // (t, k) slot -> group index
-    std::vector<int> group_gid;   // group -> gid
-    std::vector<int> group_count; // group -> its slot count
-    std::vector<int> group_start; // group -> its perm range's start (n_groups + 1 entries)
+    std::vector<int> group_of;
+    std::vector<int> group_gid;
+    std::vector<int> group_count;
+    std::vector<int> group_start;
     std::vector<int> group_cursor;
     std::unordered_map<int, int> gid_to_group;
-    std::vector<int> light_perm;          // the light slots' flat (t*top_k + k) ids, perm order
-    std::vector<int> light_row;           // each light slot's obuf perm row
-    std::vector<C3CpuExpertJob> jobs_scratch;  // the prefill hybrid's per-layer dispatch
+    std::vector<int> light_perm;
+    std::vector<int> light_row;
+    std::vector<C3CpuExpertJob> jobs_scratch;
     group_of.reserve((size_t)C * (size_t)E::kTopK);
     gid_to_group.reserve((size_t)E::kNExperts);
 
@@ -4261,9 +4446,9 @@ cudaError_t C3GpuEngine::prefill_chunk(int slot, const int* tokens, int n_tokens
             const C3GpuMambaDeviceBlock& mb = weights_.mamba[m_i++];
             C3_GPU_CUDA_CHECK(c3_gpu_launch_f32_to_bf16(d_x_norm_chunk_, d_x_bf16_chunk_,
                                                         C * d_model, stream));
-            C3_GPU_CUDA_CHECK(c3_gpu_cublas_rc(blas_.gemm_bf16(mb.in_proj, d_x_bf16_chunk_,
-                                                               d_ip_chunk_, D::kInProjRows, d_model,
-                                                               C, stream)));
+            C3_GPU_CUDA_CHECK(trunk_gemm_(mb.in_proj, (mb.quant_flags & kC3TrunkMambaInProjIQ4NL) != 0,
+                                          d_x_bf16_chunk_, d_ip_chunk_, D::kInProjRows, d_model, C,
+                                          stream));
             c3_gpu_conv_chunk_kernel<<<dim3((unsigned)((D::kXBC + 255) / 256)), dim3(256), 0, stream>>>(
                 mb.conv_weight, mb.conv_bias, d_ip_chunk_, d_conv_out_chunk_,
                 conv_state_(slot, m_i - 1), C);
@@ -4281,25 +4466,25 @@ cudaError_t C3GpuEngine::prefill_chunk(int slot, const int* tokens, int n_tokens
             C3_GPU_CUDA_CHECK(cudaGetLastError());
             C3_GPU_CUDA_CHECK(c3_gpu_launch_f32_to_bf16(d_y_chunk_, d_vec_bf16_chunk_,
                                                         C * D::kDInner, stream));
-            C3_GPU_CUDA_CHECK(c3_gpu_cublas_rc(blas_.gemm_bf16(mb.out_proj, d_vec_bf16_chunk_,
-                                                               d_m_out_chunk_, d_model, D::kDInner,
-                                                               C, stream)));
+            C3_GPU_CUDA_CHECK(trunk_gemm_(mb.out_proj, (mb.quant_flags & kC3TrunkMambaOutProjIQ4NL) != 0,
+                                          d_vec_bf16_chunk_, d_m_out_chunk_, d_model, D::kDInner, C,
+                                          stream));
             break;
         }
         case BlockKind::ATTENTION: {
             const C3GpuAttnDeviceBlock& ab = weights_.attn[a_i++];
             C3_GPU_CUDA_CHECK(c3_gpu_launch_f32_to_bf16(d_x_norm_chunk_, d_x_bf16_chunk_,
                                                         C * d_model, stream));
-            C3_GPU_CUDA_CHECK(c3_gpu_cublas_rc(blas_.gemm_bf16(ab.wq, d_x_bf16_chunk_,
-                                                               d_attn_q_chunk_, A::kQDim, d_model,
-                                                               C, stream)));
-            C3_GPU_CUDA_CHECK(c3_gpu_cublas_rc(blas_.gemm_bf16(ab.wk, d_x_bf16_chunk_,
-                                                               d_attn_k_chunk_, A::kKVDim, d_model,
-                                                               C, stream)));
-            C3_GPU_CUDA_CHECK(c3_gpu_cublas_rc(blas_.gemm_bf16(ab.wv, d_x_bf16_chunk_,
-                                                               d_attn_v_chunk_, A::kKVDim, d_model,
-                                                               C, stream)));
-            if (cfg_.kv_dtype != C3KvDtype::BF16)  // the quantized planes: the per-row Q8/FP8 append
+            C3_GPU_CUDA_CHECK(trunk_gemm_(ab.wq, (ab.quant_flags & kC3TrunkAttnWqIQ4NL) != 0,
+                                          d_x_bf16_chunk_, d_attn_q_chunk_, A::kQDim, d_model, C,
+                                          stream));
+            C3_GPU_CUDA_CHECK(trunk_gemm_(ab.wk, (ab.quant_flags & kC3TrunkAttnWkIQ4NL) != 0,
+                                          d_x_bf16_chunk_, d_attn_k_chunk_, A::kKVDim, d_model, C,
+                                          stream));
+            C3_GPU_CUDA_CHECK(trunk_gemm_(ab.wv, (ab.quant_flags & kC3TrunkAttnWvIQ4NL) != 0,
+                                          d_x_bf16_chunk_, d_attn_v_chunk_, A::kKVDim, d_model, C,
+                                          stream));
+            if (cfg_.kv_dtype != C3KvDtype::BF16)
                 C3_GPU_CUDA_CHECK(c3_gpu_launch_kv_append_chunk_q(
                     d_kvq_data_, d_kvq_scale_, slot, a_i - 1, pos, kv_tier_, d_attn_k_chunk_,
                     d_attn_v_chunk_, C, cfg_.kv_dtype, stream));
@@ -4318,9 +4503,9 @@ cudaError_t C3GpuEngine::prefill_chunk(int slot, const int* tokens, int n_tokens
                                                              c3_attn_softmax_scale(), C, stream));
             C3_GPU_CUDA_CHECK(c3_gpu_launch_f32_to_bf16(d_attn_heads_chunk_, d_vec_bf16_chunk_,
                                                         C * A::kQDim, stream));
-            C3_GPU_CUDA_CHECK(c3_gpu_cublas_rc(blas_.gemm_bf16(ab.wo, d_vec_bf16_chunk_,
-                                                               d_m_out_chunk_, d_model, A::kQDim,
-                                                               C, stream)));
+            C3_GPU_CUDA_CHECK(trunk_gemm_(ab.wo, (ab.quant_flags & kC3TrunkAttnWoIQ4NL) != 0,
+                                          d_vec_bf16_chunk_, d_m_out_chunk_, d_model, A::kQDim, C,
+                                          stream));
             break;
         }
         case BlockKind::MOE: {
@@ -4638,20 +4823,16 @@ cudaError_t C3GpuEngine::prefill_chunk(int slot, const int* tokens, int n_tokens
                 return cudaSuccess;
             };
 
-            // Kick off async H2D prefetch of the first up to 2 heavy cold experts right away
-            // so PCIe runs in parallel with all resident experts below.
             const size_t n_cold = heavy_groups.size();
             for (size_t k = 0; k < n_cold && k < 2; ++k) {
                 const int gid = group_gid[(size_t)heavy_groups[k]];
                 ++perf_.expert_misses;
                 perf_.h2d_bytes += expert_bytes_;
-                C3_GPU_CUDA_CHECK(cudaMemcpyAsync(
-                    d_prefill_scratch_[k], h_expert_store_ + (size_t)gid * expert_bytes_,
-                    expert_bytes_, cudaMemcpyHostToDevice, h2d_stream_));
+                C3_GPU_CUDA_CHECK(copy_expert_h2d_(d_prefill_scratch_[k], gid, (int)k, h2d_stream_,
+                                                   /*advise_cold=*/false));
                 C3_GPU_CUDA_CHECK(cudaEventRecord(ev_copy_done_[k], h2d_stream_));
             }
 
-            // 1. Resident hits (and empty-slot fills on the first chunk).
             for (const int g : res_groups) {
                 const int g0 = group_start[(size_t)g];
                 const int n_g = group_count[(size_t)g];
@@ -4664,15 +4845,15 @@ cudaError_t C3GpuEngine::prefill_chunk(int slot, const int* tokens, int n_tokens
                 } else {
                     ++perf_.expert_misses;
                     perf_.h2d_bytes += expert_bytes_;
-                    C3_GPU_CUDA_CHECK(cudaMemcpyAsync(
-                        slot_base, h_expert_store_ + (size_t)gid * expert_bytes_,
-                        expert_bytes_, cudaMemcpyHostToDevice, stream));
+                    if (!mmap_up_ptrs_.empty()) {
+                        if (n_cold > 0) C3_GPU_CUDA_CHECK(cudaEventSynchronize(ev_copy_done_[0]));
+                        C3_GPU_CUDA_CHECK(cudaStreamSynchronize(stream));
+                    }
+                    C3_GPU_CUDA_CHECK(copy_expert_h2d_(slot_base, gid, 0, stream, /*advise_cold=*/true));
                 }
                 C3_GPU_CUDA_CHECK(run_expert_group(slot_base, g0, n_g, nullptr));
             }
 
-            // 2. Heavy cold misses via ping-pong double-buffered scratch (zero pool
-            //    eviction) - the light ones the CPU pool took never reach this loop.
             for (size_t m = 0; m < n_cold; ++m) {
                 const size_t buf = m & 1u;
                 const int g = heavy_groups[m];
@@ -4685,30 +4866,22 @@ cudaError_t C3GpuEngine::prefill_chunk(int slot, const int* tokens, int n_tokens
                     ++perf_.expert_misses;
                     perf_.h2d_bytes += expert_bytes_;
                     C3_GPU_CUDA_CHECK(cudaStreamWaitEvent(h2d_stream_, ev_comp_done_[buf], 0));
-                    C3_GPU_CUDA_CHECK(cudaMemcpyAsync(
-                        d_prefill_scratch_[buf], h_expert_store_ + (size_t)next_gid * expert_bytes_,
-                        expert_bytes_, cudaMemcpyHostToDevice, h2d_stream_));
+                    if (!mmap_up_ptrs_.empty())
+                        C3_GPU_CUDA_CHECK(cudaEventSynchronize(ev_copy_done_[buf]));
+                    C3_GPU_CUDA_CHECK(copy_expert_h2d_(d_prefill_scratch_[buf], next_gid, (int)buf,
+                                                       h2d_stream_, /*advise_cold=*/false));
                     C3_GPU_CUDA_CHECK(cudaEventRecord(ev_copy_done_[buf], h2d_stream_));
                 }
             }
-            // The shared expert: always on, no routing weight, one GEMM pair over the
-            // chunk (its h rides d_moe_h_chunk_'s head, dead by the time it runs).
-            C3_GPU_CUDA_CHECK(c3_gpu_cublas_rc(blas_.gemm_bf16(
-                eb.shared_up, d_x_bf16_chunk_, d_moe_h_chunk_, E::kSharedIntermediate, d_model,
-                C, stream)));
+            C3_GPU_CUDA_CHECK(trunk_gemm_(eb.shared_up, (eb.quant_flags & kC3TrunkMoeShUpIQ4NL) != 0,
+                                          d_x_bf16_chunk_, d_moe_h_chunk_, E::kSharedIntermediate,
+                                          d_model, C, stream));
             C3_GPU_CUDA_CHECK(c3_moe_cuda_squ_relu(d_moe_h_chunk_, C * E::kSharedIntermediate, stream));
             C3_GPU_CUDA_CHECK(c3_gpu_launch_f32_to_bf16(d_moe_h_chunk_, d_moe_h_bf16_chunk_,
                                                         C * E::kSharedIntermediate, stream));
-            C3_GPU_CUDA_CHECK(c3_gpu_cublas_rc(blas_.gemm_bf16(
-                eb.shared_down, d_moe_h_bf16_chunk_, d_moe_shared_chunk_, d_model,
-                E::kSharedIntermediate, C, stream)));
-            // The light slots' rows land last: the staged x rows are ready (ev_cpu_xn_ -
-            // the host sync below waits only for the tiny D2H while the GPU has been
-            // running everything enqueued above), so the pool crunches them against the
-            // pinned store now, wait() joins it, and one 10.75 kB pinned -> obuf copy per
-            // slot feeds its combine row.  Nothing else writes those perm rows this
-            // block, so the combine sees the whole chunk's rows exactly as the all-GPU
-            // path built them.
+            C3_GPU_CUDA_CHECK(trunk_gemm_(eb.shared_down, (eb.quant_flags & kC3TrunkMoeShDownIQ4NL) != 0,
+                                          d_moe_h_bf16_chunk_, d_moe_shared_chunk_, d_model,
+                                          E::kSharedIntermediate, C, stream));
             if (!light_groups.empty()) {
                 C3_GPU_CUDA_CHECK(cudaEventSynchronize(ev_cpu_xn_));
                 jobs_scratch.clear();
@@ -4717,7 +4890,13 @@ cudaError_t C3GpuEngine::prefill_chunk(int slot, const int* tokens, int n_tokens
                     const int slot_tk = light_perm[(size_t)c];
                     const int gid = expert_gid(e_i - 1, h_ids[(size_t)slot_tk]);
                     C3CpuExpertJob job;
-                    job.expert = h_expert_store_ + (size_t)gid * expert_bytes_;
+                    if (!mmap_up_ptrs_.empty()) {
+                        job.expert = mmap_up_ptrs_[(size_t)gid];
+                        job.down = mmap_down_ptrs_[(size_t)gid];
+                    } else {
+                        job.expert = h_expert_store_ + (size_t)gid * expert_bytes_;
+                        job.down = nullptr;
+                    }
                     job.out = h_cpu_prefill_out_ + (size_t)c * (size_t)d_model;
                     job.x = h_cpu_prefill_xn_ + (size_t)c * (size_t)d_model;
                     jobs_scratch.push_back(job);
@@ -4763,8 +4942,7 @@ cudaError_t C3GpuEngine::prefill_chunk(int slot, const int* tokens, int n_tokens
     C3_GPU_CUDA_CHECK(
         c3_gpu_launch_rmsnorm(d_x_, weights_.final_norm, d_x_norm_, d_model, C3Mamba2Dims::kRmsEps, stream));
     C3_GPU_CUDA_CHECK(c3_gpu_launch_f32_to_bf16(d_x_norm_, d_x_bf16_, d_model, stream));
-    C3_GPU_CUDA_CHECK(c3_gpu_cublas_rc(
-        blas_.gemv_bf16(weights_.lm_head, d_x_bf16_, d_logits_, kC3GpuVocab, d_model, stream)));
+    C3_GPU_CUDA_CHECK(lm_head_gemv_(stream));
     if (sample != nullptr) {
         // The sampled tail on the chunk's last token (decode_step's SampleGpu lines): three
         // small kernels answer from d_logits_ and 4 bytes come back (the greedy readback's
@@ -4824,9 +5002,7 @@ cudaError_t C3GpuEngine::prefill_chunk_rows(int slot, const int* tokens, int n_t
             c3_gpu_launch_rmsnorm(d_x_, weights_.final_norm, d_x_norm_, d_model,
                                   C3Mamba2Dims::kRmsEps, stream));
         C3_GPU_CUDA_CHECK(c3_gpu_launch_f32_to_bf16(d_x_norm_, d_x_bf16_, d_model, stream));
-        C3_GPU_CUDA_CHECK(c3_gpu_cublas_rc(blas_.gemv_bf16(weights_.lm_head, d_x_bf16_,
-                                                           d_logits_, kC3GpuVocab, d_model,
-                                                           stream)));
+        C3_GPU_CUDA_CHECK(lm_head_gemv_(stream));
         C3_GPU_CUDA_CHECK(cudaMemcpyAsync(out_rows + (size_t)j * (size_t)kC3GpuVocab, d_logits_,
                                           sizeof(float) * (size_t)kC3GpuVocab,
                                           cudaMemcpyDeviceToHost, stream));

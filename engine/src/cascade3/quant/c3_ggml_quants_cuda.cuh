@@ -48,6 +48,10 @@ cudaError_t c3_ggml_iq4_nl_cuda_dequant_bf16(const uint8_t* __restrict__ d_packe
                                              __nv_bfloat16* __restrict__ d_out, int cols,
                                              int n_rows, cudaStream_t stream);
 
+cudaError_t c3_ggml_q8_0_cuda_gemv(const uint8_t* __restrict__ d_packed,
+                                   const float* __restrict__ d_x, float* __restrict__ d_out,
+                                   int cols, int n_rows, cudaStream_t stream);
+
 #ifdef C3_GGML_QUANTS_CUDA_IMPLEMENTATION
 
 __device__ __constant__ int8_t kC3DevIq4nlValues[16] = {
@@ -318,6 +322,47 @@ cudaError_t c3_ggml_iq4_nl_cuda_dequant_bf16(const uint8_t* __restrict__ d_packe
     const int total_bytes = n_rows * (cols / kC3GgmlIQ4NLGroupSize) * 16;
     const int blocks = (total_bytes + 255) / 256;
     c3_ggml_iq4_nl_dequant_bf16_kernel<<<blocks, 256, 0, stream>>>(d_packed, d_out, cols, n_rows);
+    return cudaGetLastError();
+}
+
+// ---- Q8_0 device GEMV (1 warp = 32 lanes per row, 1 int8 weight per lane per 32-weight block) ----
+__global__ void c3_ggml_q8_0_gemv_kernel(const uint8_t* __restrict__ packed,
+                                         const float* __restrict__ x, float* __restrict__ out,
+                                         int cols, int n_rows) {
+    const int warp_in_block = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * (blockDim.x >> 5) + warp_in_block;
+    if (row >= n_rows) return;
+    const int nb = cols / kC3GgmlQ8_0GroupSize;
+    const size_t rb = static_cast<size_t>(nb) * kC3GgmlQ8_0GroupBytes;
+    const uint8_t* row_base = packed + static_cast<size_t>(row) * rb;
+    float acc = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = row_base + static_cast<size_t>(b) * kC3GgmlQ8_0GroupBytes;
+        float d = 0.0f;
+        if (lane == 0) {
+            const uint16_t bits = static_cast<uint16_t>(__ldg(blk)) |
+                                  (static_cast<uint16_t>(__ldg(blk + 1)) << 8);
+            d = __half2float(__ushort_as_half(bits));
+        }
+        d = __shfl_sync(0xFFFFFFFFu, d, 0);
+        const int8_t q = static_cast<int8_t>(__ldg(blk + 2 + lane));
+        const float xv = __ldg(x + b * kC3GgmlQ8_0GroupSize + lane);
+        acc = fmaf(static_cast<float>(q) * d, xv, acc);
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, offset);
+    }
+    if (lane == 0) out[row] = acc;
+}
+
+cudaError_t c3_ggml_q8_0_cuda_gemv(const uint8_t* __restrict__ d_packed,
+                                   const float* __restrict__ d_x, float* __restrict__ d_out,
+                                   int cols, int n_rows, cudaStream_t stream) {
+    if (!d_packed || !d_x || !d_out || n_rows <= 0 || cols <= 0 || (cols % kC3GgmlQ8_0GroupSize) != 0)
+        return cudaErrorInvalidValue;
+    const int blocks = (n_rows + 3) / 4;
+    c3_ggml_q8_0_gemv_kernel<<<blocks, 128, 0, stream>>>(d_packed, d_x, d_out, cols, n_rows);
     return cudaGetLastError();
 }
 

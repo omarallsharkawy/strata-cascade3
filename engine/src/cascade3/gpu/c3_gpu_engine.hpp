@@ -122,6 +122,11 @@ struct C3GpuConfig {
     // init sizes the chunk scratch for exactly this many tokens, and the caller's pool
     // sizing subtracted the same bytes (plan::c3_serve_scratch_bytes), so the two agree.
     int prefill_chunk_tokens = plan::kC3PrefillChunkDefault;
+    // Phase 2: low-RAM mmap expert backing (8 MiB pinned staging + MADV_DONTNEED instead of
+    // locking all 11-15 GiB experts in cudaHostAlloc) and compact 8 GB VRAM trunk (host embed,
+    // Q8_0 lm_head, native IQ4_NL trunk projections).
+    bool low_ram_experts = false;
+    bool compact_trunk = false;
 
     // The real Cascade-3-30B-A3B shape: one slot, full context, DEFAULT_PATTERN parsed.
     static C3GpuConfig cascade3_default();
@@ -513,23 +518,37 @@ inline cudaError_t c3_gpu_cublas_rc(cublasStatus_t st) {
 // read are FP32 (the kernels take float*).  The rows of in_proj: z [0, kDInner), xBC
 // [kDInner, kDInner + kXBC), dt [kDInner + kXBC, kInProjRows) - c3_mamba2_ref.hpp's
 // layout, BF16.
+// Trunk quantization bitmasks (quant_flags on each block struct).
+inline constexpr uint32_t kC3TrunkMambaInProjIQ4NL  = 1u << 0;
+inline constexpr uint32_t kC3TrunkMambaOutProjIQ4NL = 1u << 1;
+inline constexpr uint32_t kC3TrunkAttnWqIQ4NL       = 1u << 0;
+inline constexpr uint32_t kC3TrunkAttnWkIQ4NL       = 1u << 1;
+inline constexpr uint32_t kC3TrunkAttnWvIQ4NL       = 1u << 2;
+inline constexpr uint32_t kC3TrunkAttnWoIQ4NL       = 1u << 3;
+inline constexpr uint32_t kC3TrunkMoeShUpIQ4NL      = 1u << 0;
+inline constexpr uint32_t kC3TrunkMoeShDownIQ4NL    = 1u << 1;
+
 struct C3GpuMambaDeviceBlock {
-    const __nv_bfloat16* in_proj = nullptr;   // [kInProjRows x d_model]
+    const __nv_bfloat16* in_proj = nullptr;   // [kInProjRows x d_model] (BF16 or IQ4_NL)
     const float* conv_weight = nullptr;       // [kXBC x kDConv]
     const float* conv_bias = nullptr;         // [kXBC]
     const float* a_log = nullptr;             // [kDt]
     const float* dt_bias = nullptr;           // [kDt]
     const float* d_skip = nullptr;            // [kDt]
     const float* norm_weight = nullptr;       // [kDInner]
-    const __nv_bfloat16* out_proj = nullptr;  // [d_model x kDInner]
+    const __nv_bfloat16* out_proj = nullptr;  // [d_model x kDInner] (BF16 or IQ4_NL)
+    uint32_t quant_flags = 0;                 // kC3TrunkMamba*IQ4NL bits
+    uint32_t pad_ = 0;
 };
 
-// One attention block ('*'): NoPE GQA, no biases anywhere (c3_attn_ref.hpp's layout, BF16).
+// One attention block ('*'): NoPE GQA, no biases anywhere (c3_attn_ref.hpp's layout).
 struct C3GpuAttnDeviceBlock {
-    const __nv_bfloat16* wq = nullptr;  // [kQDim x d_model]
-    const __nv_bfloat16* wk = nullptr;  // [kKVDim x d_model]
-    const __nv_bfloat16* wv = nullptr;  // [kKVDim x d_model]
-    const __nv_bfloat16* wo = nullptr;  // [d_model x kQDim]
+    const __nv_bfloat16* wq = nullptr;  // [kQDim x d_model] (BF16 or IQ4_NL)
+    const __nv_bfloat16* wk = nullptr;  // [kKVDim x d_model] (BF16 or IQ4_NL)
+    const __nv_bfloat16* wv = nullptr;  // [kKVDim x d_model] (BF16 or IQ4_NL)
+    const __nv_bfloat16* wo = nullptr;  // [d_model x kQDim] (BF16 or IQ4_NL)
+    uint32_t quant_flags = 0;           // kC3TrunkAttn*IQ4NL bits
+    uint32_t pad_ = 0;
 };
 
 // One MoE block ('E'): the router and the shared expert (the routed experts live in the
@@ -538,19 +557,24 @@ struct C3GpuAttnDeviceBlock {
 struct C3GpuMoeDeviceBlock {
     const __nv_bfloat16* gate = nullptr;             // [n_experts x d_model]
     const float* e_score_correction_bias = nullptr;  // [n_experts]; required
-    const __nv_bfloat16* shared_up = nullptr;        // [shared_intermediate x d_model]
-    const __nv_bfloat16* shared_down = nullptr;      // [d_model x shared_intermediate]
+    const __nv_bfloat16* shared_up = nullptr;        // [shared_intermediate x d_model] (BF16 or IQ4_NL)
+    const __nv_bfloat16* shared_down = nullptr;      // [d_model x shared_intermediate] (BF16 or IQ4_NL)
+    uint32_t quant_flags = 0;                        // kC3TrunkMoe*IQ4NL bits
+    uint32_t pad_ = 0;
 };
 
 // The whole trunk's device weights, one slot per block kind in the parsed order.
 struct C3GpuTrunkDeviceWeights {
-    const __nv_bfloat16* embed = nullptr;          // [kC3GpuVocab x d_model]
+    const __nv_bfloat16* embed = nullptr;          // [kC3GpuVocab x d_model] (null when embed_host != null)
     const float* block_norms = nullptr;            // [n_blocks x d_model], block-major
     const float* final_norm = nullptr;             // [d_model] (backbone.norm_f)
-    const __nv_bfloat16* lm_head = nullptr;        // [kC3GpuVocab x d_model], untied
+    const __nv_bfloat16* lm_head = nullptr;        // [kC3GpuVocab x d_model], BF16 or Q8_0
     const C3GpuMambaDeviceBlock* mamba = nullptr;  // [n_mamba]
     const C3GpuAttnDeviceBlock* attn = nullptr;    // [n_attention]
     const C3GpuMoeDeviceBlock* moe = nullptr;      // [n_moe]
+    const uint8_t* embed_host = nullptr;           // optional host/mmap token_embd (saves 672 MiB VRAM!)
+    uint32_t embed_host_ggml_type = 0;             // quant::kGgmlType* for embed_host
+    uint32_t lm_head_is_q8_0 = 0;                  // non-zero when lm_head is native GGML Q8_0 (saves 315 MiB VRAM!)
 };
 
 // One argmax reduction's partial (the block's best value and its logit index).
@@ -1149,6 +1173,22 @@ private:
     // first use; any failure falls back to the direct road for good (graphs_fail_).  The
     // tail graph set is slot-independent (global scratch only) so one set serves every
     // slot; the per-slot segment set bakes the slot's state pointers.
+    // Attaches zero-copy mmap expert pointers (low_ram_experts mode).
+    bool attach_mmap_experts(const uint8_t* const* up_ptrs, const uint8_t* const* down_ptrs,
+                             int count);
+
+private:
+    cudaError_t copy_expert_h2d_(void* dev_dst, int gid, int stage_idx, cudaStream_t stream,
+                                 bool advise_cold);
+    cudaError_t trunk_gemv_(const void* weight, bool is_iq4_nl, const __nv_bfloat16* d_x_bf16,
+                            const float* d_x_f32, float* d_out, int rows, int cols,
+                            cudaStream_t stream);
+    cudaError_t trunk_gemm_(const void* weight, bool is_iq4_nl, const __nv_bfloat16* d_x_bf16,
+                            float* d_out, int rows, int cols, int n_tokens, cudaStream_t stream);
+    cudaError_t lm_head_gemv_(cudaStream_t stream);
+    cudaError_t load_host_embed_decode_(int token, cudaStream_t stream);
+    cudaError_t load_host_embed_chunk_(const int* tokens, int C, cudaStream_t stream);
+
     cudaError_t enqueue_segment_(int slot, int seg, int pos, int token,
                                  const C3StepScalars* scal, cudaStream_t stream);
     cudaError_t enqueue_tail_(int tail_idx, cudaStream_t stream);
@@ -1272,11 +1312,16 @@ private:
     int kv_tier_ = 0;                  // the ALLOCATED tier (the ladder's rung; == ceiling when static)
     size_t kv_rate_ = 0;               // the active bytes per token per slot (from the dtype)
 
-    // The expert cache: the VRAM pool and the pinned backing store, plus the pinned
-    // readback stage (top_k ids, then the argmax token) and the sampled path's pinned
-    // logits row.
+    // The expert cache: the VRAM pool and the backing store (pinned full store OR low-RAM
+    // mmap pointers + 2x expert_bytes_ pinned staging buffers), plus the pinned readback stage.
     uint8_t* d_expert_pool_ = nullptr;   // [resident_slots_ * expert_bytes_]
-    uint8_t* h_expert_store_ = nullptr;  // pinned [total_experts_ * expert_bytes_]
+    uint8_t* h_expert_store_ = nullptr;  // pinned [total_experts_ * expert_bytes_] (null in low_ram_experts)
+    uint8_t* h_expert_stage_[2] = {nullptr, nullptr};  // pinned [2][expert_bytes_] for low_ram_experts
+    std::vector<const uint8_t*> mmap_up_ptrs_;         // [total_experts_] direct mmap up ptrs
+    std::vector<const uint8_t*> mmap_down_ptrs_;       // [total_experts_] direct mmap down ptrs
+    __nv_bfloat16* d_trunk_dequant_scratch_ = nullptr; // [kInProjRows * d_model] for compact_trunk prefill
+    float* h_embed_row_ = nullptr;                     // pinned [d_model] for host token_embd decode
+    float* h_embed_chunk_ = nullptr;                   // pinned [max_chunk_ * d_model] for host embed prefill
     int* h_stage_ = nullptr;             // pinned [top_k + 1]
 
     // The chunked prefill's scratch (max_chunk_ tokens), allocated in init.  The chunk

@@ -186,6 +186,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <unordered_set>
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#endif
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -691,9 +694,49 @@ public:
     PackSource& operator=(const PackSource&) = delete;
     ~PackSource() {
 #if !defined(_WIN32)
+        if (mmap_base_ != nullptr && mmap_size_ > 0) {
+            ::munmap(mmap_base_, mmap_size_);
+            mmap_base_ = nullptr;
+            mmap_size_ = 0;
+        }
         if (fd_ >= 0) ::close(fd_);
 #endif
         fd_ = -1;
+    }
+
+    bool ensure_mmap(std::string& err) {
+#if !defined(_WIN32)
+        if (mmap_base_ != nullptr) return true;
+        if (fd_ < 0 || file_size_ == 0) {
+            err = "cannot mmap unopened pack";
+            return false;
+        }
+        void* p = ::mmap(nullptr, static_cast<size_t>(file_size_), PROT_READ, MAP_PRIVATE, fd_, 0);
+        if (p == MAP_FAILED) {
+            err = "mmap failed for " + path_;
+            return false;
+        }
+        mmap_base_ = static_cast<uint8_t*>(p);
+        mmap_size_ = static_cast<size_t>(file_size_);
+        return true;
+#else
+        err = "mmap expert mode is POSIX-only";
+        return false;
+#endif
+    }
+
+    const uint8_t* mmap_ptr(uint64_t off) const {
+        if (mmap_base_ == nullptr || off > mmap_size_) return nullptr;
+        return mmap_base_ + off;
+    }
+
+    bool raw_bytes_entry(const quant::C3Q4PackEntry& e, const std::string& name,
+                         std::vector<uint8_t>& out, std::string& err) {
+        out.resize(static_cast<size_t>(e.data_bytes));
+        return read_raw(e.data_offset, out.data(), out.size(),
+                        "'" + name + "': reading " + std::to_string(e.data_bytes) +
+                            " raw bytes at " + std::to_string(e.data_offset),
+                        err);
     }
 
     // The pack's file descriptor (the parallel reader's road).  -1 where there is no fd:
@@ -1323,6 +1366,8 @@ private:
     std::vector<quant::C3Q4PackEntry> entries_;
     std::unordered_map<std::string, size_t> by_name_;
     std::unordered_set<std::string> ssm_a_neg_exp_;
+    uint8_t* mmap_base_ = nullptr;
+    size_t mmap_size_ = 0;
     bool is_gguf_ = false;
     bool trunk_dequant_ = false;
 };
@@ -2830,6 +2875,7 @@ struct PackTrunkItem {
     uint64_t dev_bytes = 0;  // the converted byte count (the slice's size)
     bool as_f32 = false;     // false: bf16_bytes_entry's road (BF16 device bytes)
                              // true:  f32_vec_entry's road (FP32 device bytes)
+    bool as_raw = false;     // true: copy raw packed bytes (Q8_0 lm_head / IQ4_NL compact trunk)
 };
 
 // The path-parity dump mode's file writer: a 32-byte header (magic 'C3PARDMP', a kind
@@ -2969,6 +3015,20 @@ public:
         pack_mode_ = true;
         expert_dtype_ = gpu::C3GpuExpertDtype::Q4G32;
         if (!validate_experts(err)) return false;
+#if !defined(_WIN32)
+        // Auto-enable low-RAM mmap expert backing + compact 8 GB VRAM trunk for GGUF files
+        // (override with STRATA_C3_LOW_RAM=0 / STRATA_C3_COMPACT_TRUNK=0).
+        const char* env_lr = std::getenv("STRATA_C3_LOW_RAM");
+        const char* env_ct = std::getenv("STRATA_C3_COMPACT_TRUNK");
+        low_ram_experts_ = env_lr ? (std::string(env_lr) != "0") : pack_.is_gguf();
+        compact_trunk_   = env_ct ? (std::string(env_ct) != "0") : pack_.is_gguf();
+        if (low_ram_experts_ || compact_trunk_) {
+            if (!pack_.ensure_mmap(err)) {
+                low_ram_experts_ = false;
+                compact_trunk_ = false;
+            }
+        }
+#endif
         if (!alloc_trunk_pack(err)) return false;
         int resident = 0;
         if (!compute_resident_slots(vram_experts_mb, vram_reserve_mib, resident, err)) return false;
@@ -4203,17 +4263,55 @@ private:
             if (dev == nullptr) return false;
             *dev_out = dev;
             trunk_plan_.push_back(PackTrunkItem{pack_.find(name), name,
-                                                static_cast<uint8_t*>(dev), bytes, as_f32});
+                                                static_cast<uint8_t*>(dev), bytes, as_f32, false});
             return true;
+        };
+        auto plan_compact_mat = [&](const std::string& name, std::initializer_list<uint64_t> dims,
+                                    const void** dev_out, uint32_t& qflags,
+                                    uint32_t iq4_bit) -> bool {
+            const quant::C3Q4PackEntry* e = pack_.find(name);
+            if (compact_trunk_ && e != nullptr && e->dtype == quant::kC3Q4DtypeGgmlIQ4_NL) {
+                uint64_t dummy = 0;
+                if (!pack_.bf16_plan(name, dims, dummy, err)) return false;
+                void* dev = trunk_.alloc(static_cast<size_t>(e->data_bytes), err, "'" + name + "'");
+                if (dev == nullptr) return false;
+                *dev_out = dev;
+                qflags |= iq4_bit;
+                trunk_plan_.push_back(
+                    PackTrunkItem{e, name, static_cast<uint8_t*>(dev), e->data_bytes, false, true});
+                return true;
+            }
+            return plan_item(name, dims, false, dev_out);
         };
 
         const void* dev = nullptr;
-        if (!plan_item("backbone.embeddings.weight", {vv, dd}, false, &dev)) return false;
-        trunk_.trunk.embed = dev;
+        if (compact_trunk_ && pack_.is_gguf()) {
+            const quant::C3Q4PackEntry* emb = pack_.find("backbone.embeddings.weight");
+            uint64_t dummy = 0;
+            if (emb == nullptr || !pack_.bf16_plan("backbone.embeddings.weight", {vv, dd}, dummy, err))
+                return false;
+            const uint8_t* ptr = pack_.mmap_ptr(emb->data_offset);
+            if (ptr == nullptr) {
+                err = "backbone.embeddings.weight: mmap pointer unavailable";
+                return false;
+            }
+            trunk_.trunk.embed = nullptr;
+            trunk_.trunk.embed_host = ptr;
+            trunk_.trunk.embed_host_ggml_type =
+                emb->dtype == quant::kC3Q4DtypeGgmlIQ4_NL ? quant::kGgmlTypeIQ4_NL
+                : emb->dtype == quant::kC3Q4DtypeQ8G32    ? quant::kGgmlTypeQ8_0
+                : emb->dtype == quant::kC3Q4DtypeF16      ? quant::kGgmlTypeF16
+                : emb->dtype == quant::kC3Q4DtypeBF16     ? quant::kGgmlTypeBF16
+                : emb->dtype == quant::kC3Q4DtypeGgmlQ4_0 ? quant::kGgmlTypeQ4_0
+                : emb->dtype == quant::kC3Q4DtypeGgmlQ5_0 ? quant::kGgmlTypeQ5_0
+                : emb->dtype == quant::kC3Q4DtypeGgmlQ2_0 ? quant::kGgmlTypeQ2_0
+                                                          : quant::kGgmlTypeF32;
+        } else {
+            if (!plan_item("backbone.embeddings.weight", {vv, dd}, false, &dev)) return false;
+            trunk_.trunk.embed = dev;
+            trunk_.trunk.embed_host = nullptr;
+        }
 
-        // The 52 block pre-norms, one device buffer, one slice per block (block-major, what
-        // C3GpuTrunkDeviceWeights.block_norms documents).  The slices are plan items; the
-        // upload pass fills each slice directly, like every whole buffer's item.
         void* norms = trunk_.alloc(static_cast<size_t>(cfg_.num_blocks()) * static_cast<size_t>(dd) *
                                        sizeof(float),
                                    err, "the 52 block pre-norms");
@@ -4226,14 +4324,27 @@ private:
                 pack_.find(name), name,
                 static_cast<uint8_t*>(norms) +
                     static_cast<size_t>(b) * static_cast<size_t>(dd) * sizeof(float),
-                bytes, true});
+                bytes, true, false});
         }
         trunk_.trunk.block_norms = norms;
 
         if (!plan_item("backbone.norm_f.weight", {dd}, true, &dev)) return false;
         trunk_.trunk.final_norm = dev;
-        if (!plan_item("lm_head.weight", {vv, dd}, false, &dev)) return false;
-        trunk_.trunk.lm_head = dev;
+        const quant::C3Q4PackEntry* lm_e = pack_.find("lm_head.weight");
+        if (compact_trunk_ && lm_e != nullptr && lm_e->dtype == quant::kC3Q4DtypeQ8G32) {
+            uint64_t dummy = 0;
+            if (!pack_.bf16_plan("lm_head.weight", {vv, dd}, dummy, err)) return false;
+            void* lm_dev = trunk_.alloc(static_cast<size_t>(lm_e->data_bytes), err, "'lm_head.weight'");
+            if (lm_dev == nullptr) return false;
+            trunk_.trunk.lm_head = lm_dev;
+            trunk_.trunk.lm_head_is_q8_0 = 1;
+            trunk_plan_.push_back(PackTrunkItem{
+                lm_e, "lm_head.weight", static_cast<uint8_t*>(lm_dev), lm_e->data_bytes, false, true});
+        } else {
+            if (!plan_item("lm_head.weight", {vv, dd}, false, &dev)) return false;
+            trunk_.trunk.lm_head = dev;
+            trunk_.trunk.lm_head_is_q8_0 = 0;
+        }
 
         trunk_.mamba.assign(static_cast<size_t>(cfg_.num_mamba), gpu::bridge::BridgeMambaBlock{});
         trunk_.attn.assign(static_cast<size_t>(cfg_.num_attention), gpu::bridge::BridgeAttnBlock{});
@@ -4245,8 +4356,8 @@ private:
             switch (blk.kind) {
             case BlockKind::MAMBA2: {
                 gpu::bridge::BridgeMambaBlock& m = trunk_.mamba[static_cast<size_t>(blk.mamba_idx)];
-                if (!plan_item(tensor_name(b, ".mixer.in_proj.weight"), {ipr, dd}, false,
-                               &m.in_proj))
+                if (!plan_compact_mat(tensor_name(b, ".mixer.in_proj.weight"), {ipr, dd},
+                                      &m.in_proj, m.quant_flags, gpu::kC3TrunkMambaInProjIQ4NL))
                     return false;
                 if (!plan_item(tensor_name(b, ".mixer.conv1d.weight"), {cd, 1, dc}, true,
                                &m.conv_weight))
@@ -4259,20 +4370,24 @@ private:
                 if (!plan_item(tensor_name(b, ".mixer.D"), {nh}, true, &m.d_skip)) return false;
                 if (!plan_item(tensor_name(b, ".mixer.norm.weight"), {di}, true, &m.norm_weight))
                     return false;
-                if (!plan_item(tensor_name(b, ".mixer.out_proj.weight"), {dd, di}, false,
-                               &m.out_proj))
+                if (!plan_compact_mat(tensor_name(b, ".mixer.out_proj.weight"), {dd, di},
+                                      &m.out_proj, m.quant_flags, gpu::kC3TrunkMambaOutProjIQ4NL))
                     return false;
                 break;
             }
             case BlockKind::ATTENTION: {
                 gpu::bridge::BridgeAttnBlock& a = trunk_.attn[static_cast<size_t>(blk.attn_idx)];
-                if (!plan_item(tensor_name(b, ".mixer.q_proj.weight"), {qd, dd}, false, &a.wq))
+                if (!plan_compact_mat(tensor_name(b, ".mixer.q_proj.weight"), {qd, dd}, &a.wq,
+                                      a.quant_flags, gpu::kC3TrunkAttnWqIQ4NL))
                     return false;
-                if (!plan_item(tensor_name(b, ".mixer.k_proj.weight"), {kvd, dd}, false, &a.wk))
+                if (!plan_compact_mat(tensor_name(b, ".mixer.k_proj.weight"), {kvd, dd}, &a.wk,
+                                      a.quant_flags, gpu::kC3TrunkAttnWkIQ4NL))
                     return false;
-                if (!plan_item(tensor_name(b, ".mixer.v_proj.weight"), {kvd, dd}, false, &a.wv))
+                if (!plan_compact_mat(tensor_name(b, ".mixer.v_proj.weight"), {kvd, dd}, &a.wv,
+                                      a.quant_flags, gpu::kC3TrunkAttnWvIQ4NL))
                     return false;
-                if (!plan_item(tensor_name(b, ".mixer.o_proj.weight"), {dd, qd}, false, &a.wo))
+                if (!plan_compact_mat(tensor_name(b, ".mixer.o_proj.weight"), {dd, qd}, &a.wo,
+                                      a.quant_flags, gpu::kC3TrunkAttnWoIQ4NL))
                     return false;
                 break;
             }
@@ -4285,11 +4400,13 @@ private:
                                {static_cast<uint64_t>(cfg_.n_experts)}, true,
                                &e.e_score_correction_bias))
                     return false;
-                if (!plan_item(tensor_name(b, ".mixer.shared_experts.up_proj.weight"), {si, dd},
-                               false, &e.shared_up))
+                if (!plan_compact_mat(tensor_name(b, ".mixer.shared_experts.up_proj.weight"),
+                                      {si, dd}, &e.shared_up, e.quant_flags,
+                                      gpu::kC3TrunkMoeShUpIQ4NL))
                     return false;
-                if (!plan_item(tensor_name(b, ".mixer.shared_experts.down_proj.weight"),
-                               {dd, si}, false, &e.shared_down))
+                if (!plan_compact_mat(tensor_name(b, ".mixer.shared_experts.down_proj.weight"),
+                                      {dd, si}, &e.shared_down, e.quant_flags,
+                                      gpu::kC3TrunkMoeShDownIQ4NL))
                     return false;
                 moe_block_of_idx_[static_cast<size_t>(blk.moe_idx)] = b;
                 break;
@@ -4303,16 +4420,25 @@ private:
         return true;
     }
 
-    // The pack trunk's pass 2 - the upload, in the plan's order: read + convert each
-    // planned tensor exactly as bf16_bytes / f32_vec always did (bf16_bytes_entry /
-    // f32_vec_entry; the plan's gates already ran), then the chunked pinned-stage copy
-    // into the pass-1 allocation - the same shape the old interleaved road ran, one
-    // cudaStreamSynchronize per 16 MiB chunk on the serve stream.
     bool upload_trunk_pack(std::string& err) {
         GpuUploader up;
         if (!up.init(kGpuStageBytes, stream_, err)) return false;
         for (const PackTrunkItem& it : trunk_plan_) {
-            if (it.as_f32) {
+            if (it.as_raw) {
+                std::vector<uint8_t> raw;
+                if (!pack_.raw_bytes_entry(*it.entry, it.name, raw, err)) return false;
+                if (raw.size() != it.dev_bytes) {
+                    err = "'" + it.name + "': raw upload reads " + std::to_string(raw.size()) +
+                          " bytes, plan alloc'd " + std::to_string(it.dev_bytes);
+                    return false;
+                }
+                const cudaError_t rc = up.h2d(it.dev, raw.data(), raw.size());
+                if (rc != cudaSuccess) {
+                    err = "'" + it.name + "': the host-to-device copy failed: " +
+                          cudaGetErrorString(rc);
+                    return false;
+                }
+            } else if (it.as_f32) {
                 std::vector<float> v;
                 if (!pack_.f32_vec_entry(*it.entry, it.name, v, err)) return false;
                 if (v.size() * sizeof(float) != it.dev_bytes) {
@@ -4416,6 +4542,40 @@ private:
     // exist (Windows), the old sequential order runs: the upload, then the fill.
     bool load_tail_pack(std::string& err) {
         const auto t0 = std::chrono::steady_clock::now();
+        if (low_ram_experts_) {
+            const int total = cfg_.num_moe * cfg_.n_experts;
+            std::vector<const uint8_t*> up_ptrs(static_cast<size_t>(total), nullptr);
+            std::vector<const uint8_t*> down_ptrs(static_cast<size_t>(total), nullptr);
+            for (int m = 0; m < cfg_.num_moe; ++m) {
+                const int b = moe_block_of_idx_[static_cast<size_t>(m)];
+                for (int e = 0; e < cfg_.n_experts; ++e) {
+                    const int gid = gpu::c3_gpu_expert_gid(m, e, cfg_.n_experts);
+                    const std::string ex = tensor_name(b, ".mixer.experts.") + std::to_string(e);
+                    const quant::C3Q4PackEntry* up = pack_.find(ex + ".up_proj.weight");
+                    const quant::C3Q4PackEntry* dn = pack_.find(ex + ".down_proj.weight");
+                    if (!up || !dn) {
+                        err = "mmap expert table missing entry for " + ex;
+                        return false;
+                    }
+                    up_ptrs[static_cast<size_t>(gid)] = pack_.mmap_ptr(up->data_offset);
+                    down_ptrs[static_cast<size_t>(gid)] = pack_.mmap_ptr(dn->data_offset);
+                }
+            }
+            if (!gpu::bridge::c3_gpu_bridge_attach_mmap_experts(
+                    eng_, up_ptrs.data(), down_ptrs.data(), total)) {
+                err = "failed to attach mmap experts to GPU engine";
+                return false;
+            }
+            if (!upload_trunk_pack(err)) return false;
+            const double sec =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            char buf[160];
+            std::snprintf(buf, sizeof buf,
+                          "gpu: low-ram mmap experts attached (%d experts, compact_trunk=%d) + trunk uploaded in %.2fs",
+                          total, compact_trunk_ ? 1 : 0, sec);
+            log_line(buf);
+            return true;
+        }
         std::vector<loader::C3ReadSegment> segs;
         if (!expert_segments(segs, err)) return false;
         uint64_t fill_bytes = 0;
@@ -4492,8 +4652,12 @@ private:
                                            ? static_cast<uint64_t>(vram_reserve_mib) << 20
                                            : kGpuVramReserveBytes;
         const int total = cfg_.num_moe * cfg_.n_experts;
+        const uint64_t compact_scratch =
+            compact_trunk_ ? static_cast<uint64_t>(cfg_.mamba_in_proj_rows()) *
+                                 static_cast<uint64_t>(cfg_.hidden_size) * 2u
+                           : 0u;
         const auto slots_for = [&](uint64_t scratch) -> int {
-            const uint64_t fixed = kv_bytes_ + state_bytes_ + scratch + reserve_bytes;
+            const uint64_t fixed = kv_bytes_ + state_bytes_ + scratch + compact_scratch + reserve_bytes;
             uint64_t room = 0;
             if (static_cast<uint64_t>(free_b) > fixed) room = static_cast<uint64_t>(free_b) - fixed;
             uint64_t slots = room / expert_bytes_;
@@ -4570,6 +4734,8 @@ private:
         gcfg.kv_dtype = kv_dtype_;
         gcfg.elastic_kv = elastic_kv_;
         gcfg.prefill_chunk_tokens = prefill_chunk_serve_;  // the served chunk (the fallback's survivor)
+        gcfg.low_ram_experts = low_ram_experts_;
+        gcfg.compact_trunk = compact_trunk_;
         gcfg.block_kinds.reserve(static_cast<size_t>(cfg_.num_blocks()));
         for (const BlockSpec& b : cfg_.blocks) gcfg.block_kinds.push_back(b.kind);
         std::string gerr;
@@ -5175,6 +5341,8 @@ private:
     std::vector<PackTrunkItem> trunk_plan_;   // the pack trunk's alloc/upload split (load_pack)
 
     gpu::C3GpuExpertDtype expert_dtype_ = gpu::C3GpuExpertDtype::BF16;  // BF16 or the pack's Q4G32
+    bool low_ram_experts_ = false;
+    bool compact_trunk_ = false;
     bool pack_mode_ = false;
 
     // The sampled path's RNG state: the request's splitmix64 stream (seeded from the GEN

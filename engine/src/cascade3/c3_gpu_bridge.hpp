@@ -41,42 +41,51 @@ namespace strata::cascade3::gpu::bridge {
 
 // One Mamba-2 block ('M'): C3GpuMambaDeviceBlock.
 struct BridgeMambaBlock {
-    const void* in_proj;       // [kInProjRows x d_model] BF16
-    const void* conv_weight;   // [kXBC x kDConv] FP32
-    const void* conv_bias;     // [kXBC] FP32
-    const void* a_log;         // [kDt] FP32
-    const void* dt_bias;       // [kDt] FP32
-    const void* d_skip;        // [kDt] FP32
-    const void* norm_weight;   // [kDInner] FP32
-    const void* out_proj;      // [d_model x kDInner] BF16
+    const void* in_proj = nullptr;       // [kInProjRows x d_model] (BF16 or IQ4_NL)
+    const void* conv_weight = nullptr;   // [kXBC x kDConv] FP32
+    const void* conv_bias = nullptr;     // [kXBC] FP32
+    const void* a_log = nullptr;         // [kDt] FP32
+    const void* dt_bias = nullptr;       // [kDt] FP32
+    const void* d_skip = nullptr;        // [kDt] FP32
+    const void* norm_weight = nullptr;   // [kDInner] FP32
+    const void* out_proj = nullptr;      // [d_model x kDInner] (BF16 or IQ4_NL)
+    uint32_t quant_flags = 0;            // kC3TrunkMamba*IQ4NL bits
+    uint32_t pad_ = 0;
 };
 
 // One attention block ('*'): C3GpuAttnDeviceBlock.
 struct BridgeAttnBlock {
-    const void* wq;  // [kQDim x d_model] BF16
-    const void* wk;  // [kKVDim x d_model] BF16
-    const void* wv;  // [kKVDim x d_model] BF16
-    const void* wo;  // [d_model x kQDim] BF16
+    const void* wq = nullptr;  // [kQDim x d_model] (BF16 or IQ4_NL)
+    const void* wk = nullptr;  // [kKVDim x d_model] (BF16 or IQ4_NL)
+    const void* wv = nullptr;  // [kKVDim x d_model] (BF16 or IQ4_NL)
+    const void* wo = nullptr;  // [d_model x kQDim] (BF16 or IQ4_NL)
+    uint32_t quant_flags = 0;  // kC3TrunkAttn*IQ4NL bits
+    uint32_t pad_ = 0;
 };
 
 // One MoE block ('E'): C3GpuMoeDeviceBlock (the routed experts live in the expert cache,
 // not here).
 struct BridgeMoeBlock {
-    const void* gate;                     // [n_experts x d_model] BF16
-    const void* e_score_correction_bias;  // [n_experts] FP32; required
-    const void* shared_up;                // [shared_intermediate x d_model] BF16
-    const void* shared_down;              // [d_model x shared_intermediate] BF16
+    const void* gate = nullptr;                     // [n_experts x d_model] BF16
+    const void* e_score_correction_bias = nullptr;  // [n_experts] FP32; required
+    const void* shared_up = nullptr;                // [shared_intermediate x d_model] (BF16 or IQ4_NL)
+    const void* shared_down = nullptr;              // [d_model x shared_intermediate] (BF16 or IQ4_NL)
+    uint32_t quant_flags = 0;                       // kC3TrunkMoe*IQ4NL bits
+    uint32_t pad_ = 0;
 };
 
 // The whole trunk: C3GpuTrunkDeviceWeights.
 struct BridgeTrunkWeights {
-    const void* embed;        // [kC3GpuVocab x d_model] BF16
-    const void* block_norms;  // [n_blocks x d_model] FP32, block-major
-    const void* final_norm;   // [d_model] FP32 (backbone.norm_f)
-    const void* lm_head;      // [kC3GpuVocab x d_model] BF16, untied
-    const BridgeMambaBlock* mamba;  // [n_mamba], indexed by mamba_idx
-    const BridgeAttnBlock* attn;    // [n_attention], indexed by attn_idx
-    const BridgeMoeBlock* moe;      // [n_moe], indexed by moe_idx
+    const void* embed = nullptr;        // [kC3GpuVocab x d_model] BF16 (null when embed_host != null)
+    const void* block_norms = nullptr;  // [n_blocks x d_model] FP32, block-major
+    const void* final_norm = nullptr;   // [d_model] FP32 (backbone.norm_f)
+    const void* lm_head = nullptr;      // [kC3GpuVocab x d_model] BF16 or Q8_0
+    const BridgeMambaBlock* mamba = nullptr;  // [n_mamba], indexed by mamba_idx
+    const BridgeAttnBlock* attn = nullptr;    // [n_attention], indexed by attn_idx
+    const BridgeMoeBlock* moe = nullptr;      // [n_moe], indexed by moe_idx
+    const uint8_t* embed_host = nullptr;      // optional host/mmap token_embd
+    uint32_t embed_host_ggml_type = 0;        // quant::kGgmlType* for embed_host
+    uint32_t lm_head_is_q8_0 = 0;             // non-zero when lm_head is native GGML Q8_0
 };
 
 // ---- the handle and the forwarders ----------------------------------------------
@@ -104,6 +113,8 @@ void c3_gpu_bridge_attach_weights(C3GpuBridge engine, const BridgeTrunkWeights& 
 // the checkpoint (a plain CPU memcpy; no CUDA call) before the first decode.  Null when
 // out of range or the engine is not inited.
 uint8_t* c3_gpu_bridge_pinned_expert_bytes(C3GpuBridge engine, int gid);
+bool c3_gpu_bridge_attach_mmap_experts(C3GpuBridge engine, const uint8_t* const* up_ptrs,
+                                       const uint8_t* const* down_ptrs, int count);
 
 // One routed expert's byte size (up + down, BF16), the pinned slot's stride.
 size_t c3_gpu_bridge_expert_bytes(C3GpuBridge engine);

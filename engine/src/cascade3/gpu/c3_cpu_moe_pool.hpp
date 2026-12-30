@@ -85,9 +85,10 @@ enum class C3CpuExpertKind : uint8_t {
 };
 
 struct C3CpuExpertJob {
-    const uint8_t* expert = nullptr;  // slot base: moe_inter up rows, then d_model down rows
+    const uint8_t* expert = nullptr;  // slot base (or up matrix base when down != nullptr)
     float* out = nullptr;             // [d_model] output; the routing-weight multiply stays with the caller
     const float* x = nullptr;         // this job's [d_model] activation row; null = the dispatch's shared x_norm
+    const uint8_t* down = nullptr;    // optional split down matrix base (zero-copy mmap GGUF mode)
 };
 
 class C3CpuMoePool {
@@ -366,8 +367,11 @@ inline void C3CpuMoePool::run_pass2_chunk(int chunk) {
         const int job = r / d_model_;
         const int row = r - job * d_model_;
         const int take = (d_model_ - row < n) ? (d_model_ - row) : n;
-        const uint8_t* base = jobs_[job].expert + static_cast<size_t>(moe_inter_) * up_bytes_ +
-                              static_cast<size_t>(row) * down_rb_;
+        const uint8_t* down_base =
+            jobs_[job].down != nullptr
+                ? jobs_[job].down
+                : (jobs_[job].expert + static_cast<size_t>(moe_inter_) * up_bytes_);
+        const uint8_t* base = down_base + static_cast<size_t>(row) * down_rb_;
         const float* src = h_.data() + static_cast<size_t>(job) * static_cast<size_t>(moe_inter_);
         switch (kind_) {
         case C3CpuExpertKind::Q4G32:
