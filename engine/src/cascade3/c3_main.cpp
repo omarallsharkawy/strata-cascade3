@@ -426,13 +426,18 @@ Args parse_args(int argc, char** argv) {
     // The env form of --prefill-chunk, read first so the flag (parsed below) wins.
     if (const char* env = std::getenv("STRATA_C3_PREFILL_CHUNK");
         env != nullptr && *env != '\0') {
-        errno = 0;
-        char* end = nullptr;
-        const long long v = std::strtoll(env, &end, 10);
-        if (end == nullptr || *end != '\0' || errno == ERANGE ||
-            (v != c3plan::kC3PrefillChunkDefault && v != c3plan::kC3PrefillChunkMax))
-            die("STRATA_C3_PREFILL_CHUNK takes 512 or 1024, not '" + std::string(env) + "'");
-        a.prefill_chunk = static_cast<int>(v);
+        if (std::string(env) == "auto") {
+            a.prefill_chunk = 0;
+        } else {
+            errno = 0;
+            char* end = nullptr;
+            const long long v = std::strtoll(env, &end, 10);
+            if (end == nullptr || *end != '\0' || errno == ERANGE ||
+                (v != 512 && v != 1024 && v != 2048 && v != 4096))
+                die("STRATA_C3_PREFILL_CHUNK takes 512, 1024, 2048, 4096 or auto, not '" +
+                    std::string(env) + "'");
+            a.prefill_chunk = static_cast<int>(v);
+        }
     }
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -489,10 +494,18 @@ Args parse_args(int argc, char** argv) {
             if (a.elastic_kv != "on" && a.elastic_kv != "off" && a.elastic_kv != "auto")
                 die("--elastic-kv is on, off or auto, not '" + a.elastic_kv + "'");
         } else if (name == "--prefill-chunk") {
-            a.prefill_chunk = int_value(name);
-            if (a.prefill_chunk != c3plan::kC3PrefillChunkDefault &&
-                a.prefill_chunk != c3plan::kC3PrefillChunkMax)
-                die("--prefill-chunk takes 512 or 1024, not " + std::to_string(a.prefill_chunk));
+            const std::string sv = value(name);
+            if (sv == "auto") {
+                a.prefill_chunk = 0;
+            } else {
+                errno = 0;
+                char* end = nullptr;
+                const long long v = std::strtoll(sv.c_str(), &end, 10);
+                if (end == nullptr || *end != '\0' || errno == ERANGE ||
+                    (v != 512 && v != 1024 && v != 2048 && v != 4096))
+                    die("--prefill-chunk takes 512, 1024, 2048, 4096 or auto, not '" + sv + "'");
+                a.prefill_chunk = static_cast<int>(v);
+            }
         } else if (name == "--plan-only") {
             a.plan_only = true;
         } else if (name == "--serve") {
@@ -4839,26 +4852,57 @@ private:
             compact_trunk_ ? static_cast<uint64_t>(cfg_.mamba_in_proj_rows()) *
                                  static_cast<uint64_t>(cfg_.hidden_size) * 2u
                            : 0u;
-        const uint64_t spec_reserve = draft_path_.empty() ? 0u : (360ull << 20);
-        const auto slots_for = [&](uint64_t scratch) -> int {
-            const uint64_t fixed =
-                kv_bytes_ + state_bytes_ + scratch + compact_scratch + spec_reserve + reserve_bytes;
+        const auto spec_reserve_for = [&](int chunk) -> uint64_t {
+            if (draft_path_.empty()) return 0u;
+            const uint64_t taps_b = static_cast<uint64_t>(chunk > 8 ? chunk : 8) * 5u *
+                                    static_cast<uint64_t>(cfg_.hidden_size) * 4u;
+            return (340ull << 20) + taps_b;
+        };
+        const auto slots_for_chunk = [&](int chunk) -> int {
+            const uint64_t scratch = c3plan::c3_serve_scratch_bytes(chunk);
+            const uint64_t fixed = kv_bytes_ + state_bytes_ + scratch + compact_scratch +
+                                   spec_reserve_for(chunk) + reserve_bytes;
             uint64_t room = 0;
             if (static_cast<uint64_t>(free_b) > fixed) room = static_cast<uint64_t>(free_b) - fixed;
             uint64_t slots = room / expert_bytes_;
             if (slots > int_max) slots = int_max;
-            int count = static_cast<int>(slots);
-            if (count > total) count = total;
-            return count;
+            int c = static_cast<int>(slots);
+            if (c > total) c = total;
+            return c;
         };
-        int count = slots_for(c3plan::c3_serve_scratch_bytes(prefill_chunk_ask_));
-        // The --prefill-chunk fallback: 1024 keeps serving only when its pool holds at
-        // least the floor share of the 512 plan's pool (why 90: docs/CASCADE3.md).  Never
-        // a startup failure - on a miss the serve falls back and says so in one line.
-        if (prefill_chunk_ask_ != c3plan::kC3PrefillChunkDefault) {
-            const int pool_def =
-                slots_for(c3plan::c3_serve_scratch_bytes(c3plan::kC3PrefillChunkDefault));
-            if (c3plan::pick_prefill_chunk(pool_def, count) != prefill_chunk_ask_) {
+        const int pool_def = slots_for_chunk(c3plan::kC3PrefillChunkDefault);
+        int count = 0;
+        if (prefill_chunk_ask_ == 0) {
+            // --prefill-chunk auto: pick the largest chunk (4096 -> 2048 -> 1024 -> 512) that
+            // keeps >= 85% of the 512 expert pool for peak prefill throughput without starving decode.
+            const int cands[] = {4096, 2048, 1024, 512};
+            prefill_chunk_serve_ = c3plan::kC3PrefillChunkDefault;
+            count = pool_def;
+            for (int cand : cands) {
+                const int pc = slots_for_chunk(cand);
+                if (pc >= 64 && static_cast<long long>(pc) * 100 >=
+                                    static_cast<long long>(pool_def) * 85) {
+                    prefill_chunk_serve_ = cand;
+                    count = pc;
+                    break;
+                }
+            }
+            char buf[192];
+            std::snprintf(buf, sizeof buf,
+                          "gpu: --prefill-chunk auto selected %d (%d expert slots vs %d at 512)",
+                          prefill_chunk_serve_, count, pool_def);
+            log_line(buf);
+        } else {
+            count = slots_for_chunk(prefill_chunk_ask_);
+            // Keep explicit 2048/4096 when >= 70% of 512's pool (and >= 64 slots); keep 1024 via
+            // pick_prefill_chunk (90% floor).
+            const bool ok =
+                prefill_chunk_ask_ == c3plan::kC3PrefillChunkDefault ||
+                (prefill_chunk_ask_ == c3plan::kC3PrefillChunkMax
+                     ? (c3plan::pick_prefill_chunk(pool_def, count) == prefill_chunk_ask_)
+                     : (count >= 64 && static_cast<long long>(count) * 100 >=
+                                           static_cast<long long>(pool_def) * 70));
+            if (!ok) {
                 char buf[256];
                 std::snprintf(buf, sizeof buf,
                               "gpu: --prefill-chunk %d would leave the expert pool at %d slots "
@@ -4866,15 +4910,14 @@ private:
                               prefill_chunk_ask_, count, pool_def, pool_def);
                 log_line(buf);
                 prefill_chunk_serve_ = c3plan::kC3PrefillChunkDefault;
-                count = pool_def;  // serve on the 512 plan's pool: the bigger scratch's VRAM goes back
+                count = pool_def;
             }
         }
         // --vram-reserve-mib that leaves no room for a single expert: refuse before the pool
         // is built (the person named the number, so the sentence names it and the card).
         // Without the option the start is exactly as it was: an empty room fails later, at
         // the warmup, the way it always did.
-        if (vram_reserve_mib >= 0 &&
-            slots_for(c3plan::c3_serve_scratch_bytes(prefill_chunk_serve_)) == 0) {
+        if (vram_reserve_mib >= 0 && slots_for_chunk(prefill_chunk_serve_) == 0) {
             char buf[256];
             std::snprintf(buf, sizeof buf,
                           "--vram-reserve-mib %lld leaves no room for a routed expert: the card "

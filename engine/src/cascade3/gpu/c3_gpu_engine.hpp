@@ -641,7 +641,7 @@ enum class C3DecodeTail { Argmax, LogitsHost, SampleGpu };
 // land.  The default ask (512) and the per-token scratch live in the plan header
 // (plan::kC3PrefillChunkDefault, plan::kC3PrefillChunkScratchPerToken): one source for
 // the engine's allocation and the pool sizing's subtraction.
-inline constexpr int kC3GpuPrefillMaxTokens = plan::kC3PrefillChunkMax;
+inline constexpr int kC3GpuPrefillMaxTokens = plan::kC3PrefillChunkHighMax;
 
 // The drift guards (the reviewer's ask): the default chunk's scratch estimate must stay
 // the historical 240 MiB the pool sizing always subtracted, and the 1024 ask's estimate

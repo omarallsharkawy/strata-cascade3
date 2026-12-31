@@ -4956,15 +4956,6 @@ cudaError_t C3GpuEngine::prefill_chunk(int slot, const int* tokens, int n_tokens
             };
 
             const size_t n_cold = heavy_groups.size();
-            for (size_t k = 0; k < n_cold && k < 2; ++k) {
-                const int gid = group_gid[(size_t)heavy_groups[k]];
-                ++perf_.expert_misses;
-                perf_.h2d_bytes += expert_bytes_;
-                C3_GPU_CUDA_CHECK(copy_expert_h2d_(d_prefill_scratch_[k], gid, (int)k, h2d_stream_,
-                                                   /*advise_cold=*/false));
-                C3_GPU_CUDA_CHECK(cudaEventRecord(ev_copy_done_[k], h2d_stream_));
-            }
-
             int res_miss_n = 0;
             for (const int g : res_groups) {
                 const int g0 = group_start[(size_t)g];
@@ -4979,8 +4970,8 @@ cudaError_t C3GpuEngine::prefill_chunk(int slot, const int* tokens, int n_tokens
                 } else {
                     ++perf_.expert_misses;
                     perf_.h2d_bytes += expert_bytes_;
-                    const int st_idx = 2 + (res_miss_n & 3);
-                    if (!mmap_up_ptrs_.empty() && res_miss_n >= 4) {
+                    const int st_idx = 4 + (res_miss_n & 1);
+                    if (!mmap_up_ptrs_.empty() && res_miss_n >= 2) {
                         C3_GPU_CUDA_CHECK(cudaEventSynchronize(ev_copy_done_[st_idx]));
                     }
                     C3_GPU_CUDA_CHECK(copy_expert_h2d_(slot_base, gid, st_idx, h2d_stream_,
@@ -4992,23 +4983,38 @@ cudaError_t C3GpuEngine::prefill_chunk(int slot, const int* tokens, int n_tokens
                 C3_GPU_CUDA_CHECK(run_expert_group(slot_base, g0, n_g, nullptr));
             }
 
+            // Prefetch heavy_groups[0..1] into d_prefill_scratch_[0..1] while GPU crunches res_groups!
+            for (size_t k = 0; k < n_cold && k < 2; ++k) {
+                const int gid = group_gid[(size_t)heavy_groups[k]];
+                ++perf_.expert_misses;
+                perf_.h2d_bytes += expert_bytes_;
+                C3_GPU_CUDA_CHECK(copy_expert_h2d_(d_prefill_scratch_[k], gid, (int)k, h2d_stream_,
+                                                   /*advise_cold=*/false));
+                C3_GPU_CUDA_CHECK(cudaEventRecord(ev_copy_done_[k], h2d_stream_));
+            }
+
+            // 4-slot pinned staging ring (h_expert_stage_[0..3]) + 2-slot VRAM scratch
+            // (d_prefill_scratch_[0..1]): CPU memcpy(m+2) overlaps PCIe H2D(m+1) AND GPU GEMM(m)!
             for (size_t m = 0; m < n_cold; ++m) {
                 const size_t buf = m & 1u;
+                const size_t st_idx = m & 3u;
                 const int g = heavy_groups[m];
                 const int g0 = group_start[(size_t)g];
                 const int n_g = group_count[(size_t)g];
-                C3_GPU_CUDA_CHECK(cudaStreamWaitEvent(stream, ev_copy_done_[buf], 0));
+                C3_GPU_CUDA_CHECK(cudaStreamWaitEvent(stream, ev_copy_done_[st_idx], 0));
                 C3_GPU_CUDA_CHECK(run_expert_group(d_prefill_scratch_[buf], g0, n_g, ev_comp_done_[buf]));
                 if (m + 2 < n_cold) {
                     const int next_gid = group_gid[(size_t)heavy_groups[m + 2]];
+                    const size_t next_st = (m + 2) & 3u;
                     ++perf_.expert_misses;
                     perf_.h2d_bytes += expert_bytes_;
+                    if (!mmap_up_ptrs_.empty() && m >= 2)
+                        C3_GPU_CUDA_CHECK(cudaEventSynchronize(ev_copy_done_[next_st]));
                     C3_GPU_CUDA_CHECK(cudaStreamWaitEvent(h2d_stream_, ev_comp_done_[buf], 0));
-                    if (!mmap_up_ptrs_.empty())
-                        C3_GPU_CUDA_CHECK(cudaEventSynchronize(ev_copy_done_[buf]));
-                    C3_GPU_CUDA_CHECK(copy_expert_h2d_(d_prefill_scratch_[buf], next_gid, (int)buf,
-                                                       h2d_stream_, /*advise_cold=*/false));
-                    C3_GPU_CUDA_CHECK(cudaEventRecord(ev_copy_done_[buf], h2d_stream_));
+                    C3_GPU_CUDA_CHECK(copy_expert_h2d_(d_prefill_scratch_[buf], next_gid,
+                                                       (int)next_st, h2d_stream_,
+                                                       /*advise_cold=*/false));
+                    C3_GPU_CUDA_CHECK(cudaEventRecord(ev_copy_done_[next_st], h2d_stream_));
                 }
             }
             C3_GPU_CUDA_CHECK(trunk_gemm_(eb.shared_up, (eb.quant_flags & kC3TrunkMoeShUpIQ4NL) != 0,

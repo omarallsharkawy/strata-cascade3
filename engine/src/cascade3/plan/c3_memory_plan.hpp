@@ -186,6 +186,7 @@ inline constexpr uint64_t kC3ServeFixedScratchBytes = 78198784;  // 240 MiB - 51
 // the option's own runs are in docs/CASCADE3.md).
 inline constexpr int kC3PrefillChunkDefault = 512;
 inline constexpr int kC3PrefillChunkMax = 1024;
+inline constexpr int kC3PrefillChunkHighMax = 4096;
 
 // The serve's scratch estimate for a chosen chunk (what c3_main subtracts from free VRAM
 // before sizing the expert pool, and what the engine really allocates for the chunk rows).
