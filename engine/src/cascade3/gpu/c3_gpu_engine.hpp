@@ -1358,6 +1358,7 @@ private:
     uint8_t* h_expert_stage_[kMaxMissStage] = {};      // pinned [6][expert_bytes_] for low_ram_experts
     std::vector<uint8_t*> h_pinned_chunks_;            // Tier-2 pinned RAM expert pool (64 MiB chunks)
     std::vector<int> gid_to_pinned_slot_;              // [total_experts_] -> Tier-2 slot or -1
+    std::vector<int> pinned_layer_used_;               // [n_moe_] fair per-layer Tier-2 quota tracker
     int pinned_slots_cap_ = 0;                         // total Tier-2 pinned expert slots allocated
     int pinned_used_ = 0;                              // Tier-2 slots populated so far (disjoint from VRAM)
     uint8_t* pinned_slot_ptr_(int pslot) const {

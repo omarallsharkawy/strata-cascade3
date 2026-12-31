@@ -2574,33 +2574,13 @@ cudaError_t C3GpuEngine::init(const C3GpuConfig& cfg, int resident_expert_slots,
                 }
                 pinned_bytes_ += expert_bytes_;
             }
-            // Tier-2 zero-copy pinned RAM expert cache: auto-sizes leaving 6 GiB RAM free on
-            // Linux so non-VRAM experts stream over PCIe DMA with zero memcpy and zero NVMe I/O.
-            int ask_mb = cfg_.ram_experts_mb;
+            // Tier-2 zero-copy pinned RAM expert cache (opt-in via STRATA_C3_PINNED_CACHE_MB=4096
+            // or cfg_.ram_experts_mb > 0; default 0 leaves all RAM for Linux's dynamic LRU page
+            // cache so interactive decode stays 24-28 tok/s with zero swap pressure).
+            int ask_mb = cfg_.ram_experts_mb > 0 ? cfg_.ram_experts_mb : 0;
             if (const char* penv = std::getenv("STRATA_C3_PINNED_CACHE_MB");
                 penv != nullptr && penv[0] != '\0') {
                 ask_mb = std::atoi(penv);
-            }
-            if (ask_mb < 0) {
-                ask_mb = 0;
-#if defined(__linux__)
-                std::ifstream mf("/proc/meminfo");
-                std::string key;
-                unsigned long long kb = 0;
-                while (mf >> key >> kb) {
-                    std::string unit;
-                    std::getline(mf, unit);
-                    if (key == "MemAvailable:") {
-                        const unsigned long long avail_mb = kb / 1024ull;
-                        constexpr unsigned long long kKeepFreeMb = 4608ull;  // keep >= 4.5 GiB free
-                        if (avail_mb > kKeepFreeMb + 512ull) {
-                            const unsigned long long budget = avail_mb - kKeepFreeMb;
-                            ask_mb = static_cast<int>(budget > 6656ull ? 6656ull : budget);
-                        }
-                        break;
-                    }
-                }
-#endif
             }
             const int non_vram = std::max(0, total_experts_ - resident_slots_);
             const int max_tier2 =
@@ -2624,6 +2604,7 @@ cudaError_t C3GpuEngine::init(const C3GpuConfig& cfg, int resident_expert_slots,
             }
             pinned_used_ = 0;
             gid_to_pinned_slot_.assign(static_cast<size_t>(total_experts_), -1);
+            pinned_layer_used_.assign(static_cast<size_t>(n_moe_ > 0 ? n_moe_ : 1), 0);
             if (pinned_slots_cap_ > 0) {
                 std::fprintf(stderr,
                              "[c3] gpu: tier-2 pinned RAM expert cache: %d slots (%.2f GiB, zero-copy DMA)\n",
@@ -3024,6 +3005,7 @@ void C3GpuEngine::destroy() {
     }
     h_pinned_chunks_.clear();
     gid_to_pinned_slot_.clear();
+    pinned_layer_used_.clear();
     pinned_slots_cap_ = 0;
     pinned_used_ = 0;
     mmap_fd_ = -1;
@@ -3188,9 +3170,16 @@ cudaError_t C3GpuEngine::copy_expert_h2d_(void* dev_dst, int gid, int stage_idx,
                 return cudaMemcpyAsync(dev_dst, pinned_slot_ptr_(pslot), expert_bytes_,
                                        cudaMemcpyHostToDevice, stream);
             }
-            // Once Tier-1 VRAM is full, admit disjoint non-VRAM misses into Tier-2 pinned RAM.
-            if (pinned_used_ < pinned_slots_cap_ && lru_.resident_count() >= lru_.capacity()) {
+            // Fair per-layer Tier-2 quota so early layers never starve layers 18..22!
+            const int layer_i = gid / C3MoeDims::kNExperts;
+            const int n_moe = n_moe_ > 0 ? n_moe_ : 1;
+            const int layer_quota =
+                (pinned_slots_cap_ / n_moe) + (layer_i < (pinned_slots_cap_ % n_moe) ? 1 : 0);
+            if (pinned_used_ < pinned_slots_cap_ && lru_.resident_count() >= lru_.capacity() &&
+                layer_i >= 0 && static_cast<size_t>(layer_i) < pinned_layer_used_.size() &&
+                pinned_layer_used_[static_cast<size_t>(layer_i)] < layer_quota) {
                 const int ns = pinned_used_++;
+                ++pinned_layer_used_[static_cast<size_t>(layer_i)];
                 uint8_t* dst_p = pinned_slot_ptr_(ns);
                 const size_t down_bytes = expert_bytes_ - expert_up_bytes_;
                 std::memcpy(dst_p, mmap_up_ptrs_[static_cast<size_t>(gid)], expert_up_bytes_);
