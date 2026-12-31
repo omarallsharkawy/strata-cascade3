@@ -270,7 +270,7 @@ struct Args {
     std::string model_dir;
     std::string pack_path;  // a .c3q pack or .gguf; the alternative weight source to --model-dir
     std::string draft_path; // --draft / --dflash2 FILE.gguf: DFlash2 speculative drafter
-    int spec_max_draft = 7; // --spec-max-draft N (1..7, capped by drafter block_size - 1)
+    int spec_max_draft = 4; // --spec-max-draft N (1..7, default 4: optimal for 8 GB VRAM MoE)
     int spec_causal = -1;   // --spec-causal 0|1 (-1 = use GGUF dflash.attention.causal)
     long long ctx = kDefaultCtx;
     int slots = 1;
@@ -326,7 +326,7 @@ void usage() {
         "  --draft FILE.gguf    DFlash2 speculative drafter GGUF (alias --dflash2; e.g. ARRANCORE\n"
         "                       DFlash2-Cascade-3-30B-A3B-SWIM-VRAMfree-M-GGUF.gguf) with fast device-side\n"
         "                       Mamba-2 rollback.\n"
-        "  --spec-max-draft N   max tokens drafted per speculative round (1..7, default 7).\n"
+        "  --spec-max-draft N   max tokens drafted per speculative round (1..7, default 4).\n"
         "  --spec-causal 0|1    override DFlash2 block causal attention mask (default: GGUF metadata).\n"
         "  --ctx N              the context ceiling per slot, tokens (default 131072; accepted up\n"
         "                       to 524288 - beyond the arch's trained 131072 the engine notes that\n"

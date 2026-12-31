@@ -2437,11 +2437,13 @@ cudaError_t C3GpuEngine::init(const C3GpuConfig& cfg, int resident_expert_slots,
             return out_rc;
         }
         pinned_bytes_ += (size_t)E::kTopK * (size_t)A::kDModel * sizeof(float);
-        miss_count_.assign((size_t)total_experts_, 0);
         cpu_miss_threads_ = cpu_env.mode == C3CpuExpertsMode::Fixed
                                 ? cpu_env.threads
                                 : c3_cpu_miss_default_threads();
         cpu_pool_.start(cpu_miss_threads_);
+    }
+    if (total_experts_ > 0) {
+        miss_count_.assign((size_t)total_experts_, 0);
     }
 
     // The prefill-side hybrid's staging (the chunked prefill's low-count cold experts, one
@@ -2879,7 +2881,7 @@ void C3GpuEngine::advise_expert_resident_(int gid) {
     if (!excl_cache) return;
     uint8_t& hits = vram_hot_hits_[static_cast<size_t>(gid)];
     if (hits < 255u) ++hits;
-    if (hits == 2u) {
+    if (hits == 3u) {
         // Proven hot in VRAM: drop duplicate clean pages from Linux's RAM page cache so
         // non-VRAM cold experts stay 100% RAM-resident with zero NVMe disk thrashing.
         const size_t down_bytes = expert_bytes_ - expert_up_bytes_;
@@ -3688,10 +3690,28 @@ cudaError_t C3GpuEngine::run_expert_section_(int slot, int moe_idx, cudaStream_t
         int hit_slot[E::kTopK];
         int miss_k[E::kTopK];
         int miss_slot[E::kTopK];
+        int cold_k[E::kTopK];
         int cpu_miss_k[E::kTopK];
         C3CpuExpertJob cpu_jobs[E::kTopK];
         C3CpuMissJoin cpu_miss_join;  // after cpu_jobs: destroyed first, joins the workers
-        int n_miss = 0, n_cpu = 0, n_pooled = 0, fail_m = -1;
+        int n_miss = 0, n_cold = 0, n_cpu = 0, n_pooled = 0, fail_m = -1;
+        // Scan-resistant 3-hit VRAM admission in low_ram_experts mode: once the VRAM pool
+        // is full, 1-hit/2-hit cold misses stream through d_prefill_scratch_[0..1] without
+        // evicting hot VRAM experts, keeping the VRAM + Linux RAM page cache cleanly
+        // partitioned with near-zero NVMe re-reads.
+        static const int decode_admit_env = [] {
+            const char* v = std::getenv("STRATA_C3_DECODE_ADMIT");
+            if (v != nullptr && v[0] != '\0') {
+                const int n = std::atoi(v);
+                return n >= 1 ? n : 1;
+            }
+            return 3;
+        }();
+        const bool scan_resist = !cpu_miss_active_ && cfg_.low_ram_experts &&
+                                 decode_admit_env > 1 &&
+                                 d_prefill_scratch_[0] != nullptr &&
+                                 d_prefill_scratch_[1] != nullptr &&
+                                 lru_.resident_count() >= lru_.capacity();
         for (int k = 0; k < E::kTopK; ++k) {
             gids[k] = expert_gid(moe_idx, h_stage_[k]);
             hit_slot[k] = -1;
@@ -3701,7 +3721,7 @@ cudaError_t C3GpuEngine::run_expert_section_(int slot, int moe_idx, cudaStream_t
                 lru_.pin(gids[k]);  // a miss's seat must not take this token's hits
                 ++perf_.expert_hits;
                 advise_expert_resident_(gids[k]);
-                if (cpu_miss_active_) miss_count_[gids[k]] = 0;
+                if (!miss_count_.empty()) miss_count_[gids[k]] = 0;
             } else if (cpu_miss_active_ &&
                        ++miss_count_[gids[k]] < kC3CpuMissPromoteThreshold) {
                 // The pool computes this expert from the pinned store against the
@@ -3720,8 +3740,13 @@ cudaError_t C3GpuEngine::run_expert_section_(int slot, int moe_idx, cudaStream_t
                 ++n_cpu;
                 ++perf_.expert_misses;
                 ++perf_.cpu_expert_runs;
+            } else if (scan_resist && !miss_count_.empty() &&
+                       ++miss_count_[gids[k]] < decode_admit_env) {
+                cold_k[n_cold++] = k;
+                ++perf_.expert_misses;
+                perf_.h2d_bytes += expert_bytes_;
             } else {
-                if (cpu_miss_active_) miss_count_[gids[k]] = 0;
+                if (!miss_count_.empty()) miss_count_[gids[k]] = 0;
                 miss_k[n_miss++] = k;
             }
         }
@@ -3831,6 +3856,22 @@ cudaError_t C3GpuEngine::run_expert_section_(int slot, int moe_idx, cudaStream_t
             C3_GPU_CUDA_CHECK(cudaStreamWaitEvent(stream, ev_copy_done_[m], 0));
             C3_GPU_CUDA_CHECK(run_expert_k(
                 d_expert_pool_ + (size_t)miss_slot[m] * expert_bytes_, k));
+        }
+        // Cold misses (scan-resistant streaming): ride double-buffered d_prefill_scratch_[0..1]
+        // with dedicated pinned staging slots [n_miss .. n_miss + n_cold - 1] (<= 6 total).
+        for (int c = 0; c < n_cold; ++c) {
+            const int k = cold_k[c];
+            const int buf = c & 1;
+            const int st_idx = n_miss + c;
+            if (c >= 2) {
+                C3_GPU_CUDA_CHECK(cudaStreamWaitEvent(h2d_stream_, ev_comp_done_[buf], 0));
+            }
+            C3_GPU_CUDA_CHECK(copy_expert_h2d_(
+                d_prefill_scratch_[buf], gids[k], st_idx, h2d_stream_, /*advise_cold=*/false));
+            C3_GPU_CUDA_CHECK(cudaEventRecord(ev_copy_done_[st_idx], h2d_stream_));
+            C3_GPU_CUDA_CHECK(cudaStreamWaitEvent(stream, ev_copy_done_[st_idx], 0));
+            C3_GPU_CUDA_CHECK(run_expert_k(d_prefill_scratch_[buf], k));
+            C3_GPU_CUDA_CHECK(cudaEventRecord(ev_comp_done_[buf], stream));
         }
         // The CPU misses' rows land last: wait() joins the workers (their outputs are
         // complete), then one 10.75 kB pinned -> obuf copy per slot feeds its combine
