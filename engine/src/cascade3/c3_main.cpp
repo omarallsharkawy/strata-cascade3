@@ -734,12 +734,15 @@ public:
         }
         mmap_base_ = static_cast<uint8_t*>(p);
         mmap_size_ = static_cast<size_t>(file_size_);
+        (void)::posix_fadvise(fd_, 0, static_cast<off_t>(file_size_), POSIX_FADV_RANDOM);
         return true;
 #else
         err = "mmap expert mode is POSIX-only";
         return false;
 #endif
     }
+
+    const uint8_t* mmap_base() const { return mmap_base_; }
 
     const uint8_t* mmap_ptr(uint64_t off) const {
         if (mmap_base_ == nullptr || off > mmap_size_) return nullptr;
@@ -4727,7 +4730,26 @@ private:
                 err = "failed to attach mmap experts to GPU engine";
                 return false;
             }
+            gpu::bridge::c3_gpu_bridge_set_mmap_backing(eng_, pack_.fd(), pack_.mmap_base());
             if (!upload_trunk_pack(err)) return false;
+#if !defined(_WIN32)
+            // Free the uploaded trunk (~1.42 GiB) from Linux page cache so the RAM page cache
+            // is dedicated to non-VRAM cold experts instead of duplicating VRAM-resident weights.
+            if (pack_.fd() >= 0) {
+                const long ps_l = ::sysconf(_SC_PAGESIZE);
+                const uint64_t ps = ps_l > 0 ? static_cast<uint64_t>(ps_l) : 4096u;
+                for (const PackTrunkItem& it : trunk_plan_) {
+                    if (it.entry == nullptr || it.entry->data_bytes < ps) continue;
+                    const uint64_t off = it.entry->data_offset;
+                    const uint64_t start = (off + ps - 1u) & ~(ps - 1u);
+                    const uint64_t end = (off + it.entry->data_bytes) & ~(ps - 1u);
+                    if (end > start) {
+                        (void)::posix_fadvise(pack_.fd(), static_cast<off_t>(start),
+                                              static_cast<off_t>(end - start), POSIX_FADV_DONTNEED);
+                    }
+                }
+            }
+#endif
             const double sec =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             char buf[160];

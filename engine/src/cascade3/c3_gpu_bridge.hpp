@@ -115,6 +115,7 @@ void c3_gpu_bridge_attach_weights(C3GpuBridge engine, const BridgeTrunkWeights& 
 uint8_t* c3_gpu_bridge_pinned_expert_bytes(C3GpuBridge engine, int gid);
 bool c3_gpu_bridge_attach_mmap_experts(C3GpuBridge engine, const uint8_t* const* up_ptrs,
                                        const uint8_t* const* down_ptrs, int count);
+void c3_gpu_bridge_set_mmap_backing(C3GpuBridge engine, int fd, const uint8_t* base);
 
 // One routed expert's byte size (up + down, BF16), the pinned slot's stride.
 size_t c3_gpu_bridge_expert_bytes(C3GpuBridge engine);

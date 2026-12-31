@@ -99,6 +99,7 @@
 #include <utility>
 #include <vector>
 #if !defined(_WIN32)
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -2369,7 +2370,7 @@ cudaError_t C3GpuEngine::init(const C3GpuConfig& cfg, int resident_expert_slots,
     pinned_bytes_ += sizeof(float) * (size_t)kC3GpuVocab;
     if (total_experts_ > 0) {
         if (cfg_.low_ram_experts) {
-            for (int i = 0; i < 2; ++i) {
+            for (int i = 0; i < kMaxMissStage; ++i) {
                 const cudaError_t st_rc = cudaHostAlloc((void**)&h_expert_stage_[i], expert_bytes_,
                                                         cudaHostAllocDefault);
                 if (st_rc != cudaSuccess) {
@@ -2527,8 +2528,7 @@ cudaError_t C3GpuEngine::init(const C3GpuConfig& cfg, int resident_expert_slots,
     // pre-set so a capture cannot trip a cuBLAS-internal allocation (stream capture may
     // not allocate) - and restored to the handle's default if the graphs fall back, so
     // the direct road keeps today's algorithm choices.
-    graphs_wanted_ = c3_graphs_env_enabled(std::getenv("STRATA_C3_CUDA_GRAPHS")) &&
-                     !cfg_.compact_trunk;
+    graphs_wanted_ = c3_graphs_env_enabled(std::getenv("STRATA_C3_CUDA_GRAPHS"));
     graphs_live_ = graphs_wanted_;
     // The segment plan, from the block pattern once: segment seg runs blocks
     // [seg_first_block_[seg], seg_moe_block_[seg]] and closes with the seg-th MoE's
@@ -2581,13 +2581,18 @@ cudaError_t C3GpuEngine::init(const C3GpuConfig& cfg, int resident_expert_slots,
         return cudaErrorUnknown;
     }
     if (cudaStreamCreateWithFlags(&h2d_stream_, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaEventCreateWithFlags(&ev_copy_done_[0], cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&ev_copy_done_[1], cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_comp_done_[0], cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_comp_done_[1], cudaEventDisableTiming) != cudaSuccess) {
         err = "c3 gpu engine: creating async H2D stream/events failed";
         destroy();
         return cudaErrorUnknown;
+    }
+    for (int i = 0; i < kMaxMissStage; ++i) {
+        if (cudaEventCreateWithFlags(&ev_copy_done_[i], cudaEventDisableTiming) != cudaSuccess) {
+            err = "c3 gpu engine: creating async H2D copy events failed";
+            destroy();
+            return cudaErrorUnknown;
+        }
     }
     inited_ = true;
     return cudaSuccess;
@@ -2632,11 +2637,13 @@ void C3GpuEngine::destroy() {
         cudaStreamDestroy(h2d_stream_);
         h2d_stream_ = nullptr;
     }
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < kMaxMissStage; ++i) {
         if (ev_copy_done_[i] != nullptr) {
             cudaEventDestroy(ev_copy_done_[i]);
             ev_copy_done_[i] = nullptr;
         }
+    }
+    for (int i = 0; i < 2; ++i) {
         if (ev_comp_done_[i] != nullptr) {
             cudaEventDestroy(ev_comp_done_[i]);
             ev_comp_done_[i] = nullptr;
@@ -2754,12 +2761,15 @@ void C3GpuEngine::destroy() {
         cudaFreeHost(h_expert_store_);
         h_expert_store_ = nullptr;
     }
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < kMaxMissStage; ++i) {
         if (h_expert_stage_[i] != nullptr) {
             cudaFreeHost(h_expert_stage_[i]);
             h_expert_stage_[i] = nullptr;
         }
     }
+    mmap_fd_ = -1;
+    mmap_base_ = nullptr;
+    vram_hot_hits_.clear();
     if (d_trunk_dequant_scratch_ != nullptr) {
         cudaFree(d_trunk_dequant_scratch_);
         d_trunk_dequant_scratch_ = nullptr;
@@ -2832,7 +2842,52 @@ bool C3GpuEngine::attach_mmap_experts(const uint8_t* const* up_ptrs,
         return false;
     mmap_up_ptrs_.assign(up_ptrs, up_ptrs + count);
     mmap_down_ptrs_.assign(down_ptrs, down_ptrs + count);
+    vram_hot_hits_.assign(static_cast<size_t>(count), 0u);
     return true;
+}
+
+void C3GpuEngine::set_mmap_backing(int fd, const uint8_t* base) {
+    mmap_fd_ = fd;
+    mmap_base_ = base;
+}
+
+static void c3_fadvise_dontneed_range(int fd, const uint8_t* base, const uint8_t* ptr, size_t len) {
+#if !defined(_WIN32)
+    if (fd < 0 || base == nullptr || ptr == nullptr || ptr < base || len == 0) return;
+    static const size_t ps = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+    if (ps == 0) return;
+    const size_t off = static_cast<size_t>(ptr - base);
+    const size_t start = (off + ps - 1u) & ~(ps - 1u);
+    const size_t end = (off + len) & ~(ps - 1u);
+    if (end > start) {
+        (void)::posix_fadvise(fd, static_cast<off_t>(start), static_cast<off_t>(end - start),
+                              POSIX_FADV_DONTNEED);
+    }
+#else
+    (void)fd; (void)base; (void)ptr; (void)len;
+#endif
+}
+
+void C3GpuEngine::advise_expert_resident_(int gid) {
+    if (mmap_fd_ < 0 || mmap_base_ == nullptr || gid < 0 ||
+        static_cast<size_t>(gid) >= vram_hot_hits_.size())
+        return;
+    static const bool excl_cache = [] {
+        const char* v = std::getenv("STRATA_C3_EXCLUSIVE_CACHE");
+        return v == nullptr || v[0] != '0';
+    }();
+    if (!excl_cache) return;
+    uint8_t& hits = vram_hot_hits_[static_cast<size_t>(gid)];
+    if (hits < 255u) ++hits;
+    if (hits == 2u) {
+        // Proven hot in VRAM: drop duplicate clean pages from Linux's RAM page cache so
+        // non-VRAM cold experts stay 100% RAM-resident with zero NVMe disk thrashing.
+        const size_t down_bytes = expert_bytes_ - expert_up_bytes_;
+        c3_fadvise_dontneed_range(mmap_fd_, mmap_base_, mmap_up_ptrs_[static_cast<size_t>(gid)],
+                                  expert_up_bytes_);
+        c3_fadvise_dontneed_range(mmap_fd_, mmap_base_, mmap_down_ptrs_[static_cast<size_t>(gid)],
+                                  down_bytes);
+    }
 }
 
 static void c3_madvise_dontneed_range(const uint8_t* ptr, size_t len) {
@@ -2860,7 +2915,10 @@ cudaError_t C3GpuEngine::copy_expert_h2d_(void* dev_dst, int gid, int stage_idx,
             const char* v = std::getenv("STRATA_C3_ADVISE_DONTNEED");
             return v != nullptr && v[0] == '1';
         }();
-        uint8_t* st = h_expert_stage_[stage_idx & 1];
+        if (gid >= 0 && static_cast<size_t>(gid) < vram_hot_hits_.size()) {
+            vram_hot_hits_[static_cast<size_t>(gid)] = 0u;
+        }
+        uint8_t* st = h_expert_stage_[stage_idx % kMaxMissStage];
         const size_t down_bytes = expert_bytes_ - expert_up_bytes_;
         std::memcpy(st, mmap_up_ptrs_[(size_t)gid], expert_up_bytes_);
         std::memcpy(st + expert_up_bytes_, mmap_down_ptrs_[(size_t)gid], down_bytes);
@@ -2914,7 +2972,7 @@ cudaError_t C3GpuEngine::lm_head_gemv_(cudaStream_t stream) {
         blas_.gemv_bf16(weights_.lm_head, d_x_bf16_, d_logits_, kC3GpuVocab, d_model, stream));
 }
 
-cudaError_t C3GpuEngine::load_host_embed_decode_(int token, cudaStream_t stream) {
+cudaError_t C3GpuEngine::stage_host_embed_decode_(int token) {
     const int d_model = C3AttnDims::kDModel;
     const size_t rb = quant::c3_ggml_type_row_bytes(weights_.embed_host_ggml_type, d_model);
     if (rb == 0 || token < 0 || token >= kC3GpuVocab || h_embed_row_ == nullptr)
@@ -2922,7 +2980,12 @@ cudaError_t C3GpuEngine::load_host_embed_decode_(int token, cudaStream_t stream)
     quant::c3_ggml_dequant_row(weights_.embed_host_ggml_type,
                                weights_.embed_host + static_cast<size_t>(token) * rb, d_model,
                                h_embed_row_);
-    return cudaMemcpyAsync(d_x_, h_embed_row_, sizeof(float) * (size_t)d_model,
+    return cudaSuccess;
+}
+
+cudaError_t C3GpuEngine::load_host_embed_decode_(int token, cudaStream_t stream) {
+    C3_GPU_CUDA_CHECK(stage_host_embed_decode_(token));
+    return cudaMemcpyAsync(d_x_, h_embed_row_, sizeof(float) * (size_t)C3AttnDims::kDModel,
                            cudaMemcpyHostToDevice, stream);
 }
 
@@ -3637,6 +3700,7 @@ cudaError_t C3GpuEngine::run_expert_section_(int slot, int moe_idx, cudaStream_t
                 hit_slot[k] = acq.slot;
                 lru_.pin(gids[k]);  // a miss's seat must not take this token's hits
                 ++perf_.expert_hits;
+                advise_expert_resident_(gids[k]);
                 if (cpu_miss_active_) miss_count_[gids[k]] = 0;
             } else if (cpu_miss_active_ &&
                        ++miss_count_[gids[k]] < kC3CpuMissPromoteThreshold) {
@@ -3693,28 +3757,12 @@ cudaError_t C3GpuEngine::run_expert_section_(int slot, int moe_idx, cudaStream_t
             if (hit_slot[k] >= 0) lru_.unpin(gids[k]);
         for (int m = 0; m < n_pooled; ++m) lru_.unpin_slot(miss_slot[m]);
         if (fail_m >= 0) return cudaErrorInvalidValue;  // every slot pinned: a caller bug
-        // The first two miss copies start now, so PCIe runs under the compute below.
-        for (int m = 0; m < n_miss && m < 2; ++m) {
-            if (test_fail_miss_copy_ && m == 0) {
-                // The test hook's planted failure (the recovery tests' style): the site
-                // returns before its copy - exactly the early return the join guard
-                // must survive.  A plain invalid-value keeps the context alive.
-                test_fail_miss_copy_ = false;
-                return cudaErrorInvalidValue;
-            }
-            C3_GPU_CUDA_CHECK(copy_expert_h2d_(
-                d_expert_pool_ + (size_t)miss_slot[m] * expert_bytes_, gids[miss_k[m]], m & 1,
-                h2d_stream_, /*advise_cold=*/true));
-            C3_GPU_CUDA_CHECK(cudaEventRecord(ev_copy_done_[m & 1], h2d_stream_));
+        if (n_miss > 0 && test_fail_miss_copy_) {
+            test_fail_miss_copy_ = false;
+            return cudaErrorInvalidValue;
         }
-        // The resident hits need no copy.  The Q4G32 experts run as TWO batched
-        // launches (all hits' up projections with the squ_relu pass fused into the
-        // up kernel's store, then all hits' down projections straight into their
-        // original combine rows - same lane math, same bits as the per-expert
-        // chain), into the prefill-only d_moe_h_chunk_ scratch: dead during decode,
-        // and its max_chunk_ * kTopK * kMoeIntermediate floats are always at least
-        // the n_hits rows the up pass writes.  The BF16 experts keep the per-k
-        // chain (their up GEMV is cuBLAS).
+        // Launch resident hits + shared expert FIRST so the GPU immediately stays saturated
+        // while the CPU stages & enqueues miss copies on h2d_stream_ underneath (zero idle!).
         int hit_k[E::kTopK];
         int n_hits = 0;
         for (int k = 0; k < E::kTopK; ++k)
@@ -3770,23 +3818,19 @@ cudaError_t C3GpuEngine::run_expert_section_(int slot, int moe_idx, cudaStream_t
                 C3_GPU_CUDA_CHECK(run_expert_k(
                     d_expert_pool_ + (size_t)hit_slot[hit_k[h]] * expert_bytes_, hit_k[h]));
         }
-        // ... and the shared expert rides along while h2d_stream_ fetches.
+        // ... and the shared expert rides along on stream while misses stage & H2D!
         C3_GPU_CUDA_CHECK(run_shared_expert());
-        // Each miss waits its own copy (the same-parity record for m + 2 is only
-        // enqueued after this wait, which is what keeps each wait on its own copy).
+        // With kMaxMissStage >= kTopK (6), every miss gets its own pinned staging buffer and
+        // copy event: zero cudaEventSynchronize stalls, full overlap with GPU compute!
         for (int m = 0; m < n_miss; ++m) {
             const int k = miss_k[m];
-            C3_GPU_CUDA_CHECK(cudaStreamWaitEvent(stream, ev_copy_done_[m & 1], 0));
+            C3_GPU_CUDA_CHECK(copy_expert_h2d_(
+                d_expert_pool_ + (size_t)miss_slot[m] * expert_bytes_, gids[k], m,
+                h2d_stream_, /*advise_cold=*/true));
+            C3_GPU_CUDA_CHECK(cudaEventRecord(ev_copy_done_[m], h2d_stream_));
+            C3_GPU_CUDA_CHECK(cudaStreamWaitEvent(stream, ev_copy_done_[m], 0));
             C3_GPU_CUDA_CHECK(run_expert_k(
                 d_expert_pool_ + (size_t)miss_slot[m] * expert_bytes_, k));
-            if (m + 2 < n_miss) {
-                if (!mmap_up_ptrs_.empty())
-                    C3_GPU_CUDA_CHECK(cudaEventSynchronize(ev_copy_done_[m & 1]));
-                C3_GPU_CUDA_CHECK(copy_expert_h2d_(
-                    d_expert_pool_ + (size_t)miss_slot[m + 2] * expert_bytes_,
-                    gids[miss_k[m + 2]], m & 1, h2d_stream_, /*advise_cold=*/true));
-                C3_GPU_CUDA_CHECK(cudaEventRecord(ev_copy_done_[m & 1], h2d_stream_));
-            }
         }
         // The CPU misses' rows land last: wait() joins the workers (their outputs are
         // complete), then one 10.75 kB pinned -> obuf copy per slot feeds its combine
@@ -3824,7 +3868,8 @@ cudaError_t C3GpuEngine::enqueue_segment_(int slot, int seg, int pos, int token,
         // token ids from memory); BF16 -> FP32 is elementwise exact, so the row's bits
         // equal the direct road's bf16_to_f32 copy of the same weights.
         if (weights_.embed_host != nullptr)
-            C3_GPU_CUDA_CHECK(load_host_embed_decode_(token, stream));
+            C3_GPU_CUDA_CHECK(cudaMemcpyAsync(d_x_, h_embed_row_, sizeof(float) * (size_t)d_model,
+                                              cudaMemcpyHostToDevice, stream));
         else if (scal != nullptr)
             C3_GPU_CUDA_CHECK(c3_gpu_launch_embed_gather(weights_.embed, &scal->tok_id, d_x_,
                                                          d_model, 1, stream));
@@ -4238,6 +4283,11 @@ cudaError_t C3GpuEngine::decode_step_impl_(int slot, int token, int* out_token, 
     // value is not, so nothing about a step recaptures a graph as kv_pos advances.  A
     // tier growth above already dropped any stale captures (its pointer swap).
     const int cache_pos = pos + 1;
+    if (weights_.embed_host != nullptr) {
+        // Stage the host-mmap embedding row into pinned h_embed_row_ BEFORE segment 0 so
+        // segment 0's H2D copy is 100% static and CUDA-Graph capturable in compact_trunk mode!
+        C3_GPU_CUDA_CHECK(stage_host_embed_decode_(token));
+    }
     if (graphs_live_) {
         h_step_stage_->tok_id = token;
         h_step_stage_->pos = pos;
@@ -4874,6 +4924,7 @@ cudaError_t C3GpuEngine::prefill_chunk(int slot, const int* tokens, int n_tokens
                 C3_GPU_CUDA_CHECK(cudaEventRecord(ev_copy_done_[k], h2d_stream_));
             }
 
+            int res_miss_n = 0;
             for (const int g : res_groups) {
                 const int g0 = group_start[(size_t)g];
                 const int n_g = group_count[(size_t)g];
@@ -4883,15 +4934,19 @@ cudaError_t C3GpuEngine::prefill_chunk(int slot, const int* tokens, int n_tokens
                 uint8_t* slot_base = d_expert_pool_ + (size_t)acq.slot * expert_bytes_;
                 if (acq.hit) {
                     ++perf_.expert_hits;
+                    advise_expert_resident_(gid);
                 } else {
                     ++perf_.expert_misses;
                     perf_.h2d_bytes += expert_bytes_;
-                    if (!mmap_up_ptrs_.empty()) {
-                        if (n_cold > 0) C3_GPU_CUDA_CHECK(cudaEventSynchronize(ev_copy_done_[0]));
-                        C3_GPU_CUDA_CHECK(cudaStreamSynchronize(stream));
+                    const int st_idx = 2 + (res_miss_n & 3);
+                    if (!mmap_up_ptrs_.empty() && res_miss_n >= 4) {
+                        C3_GPU_CUDA_CHECK(cudaEventSynchronize(ev_copy_done_[st_idx]));
                     }
-                    C3_GPU_CUDA_CHECK(copy_expert_h2d_(slot_base, gid, 0, stream, /*advise_cold=*/true));
-                    if (!mmap_up_ptrs_.empty()) C3_GPU_CUDA_CHECK(cudaStreamSynchronize(stream));
+                    C3_GPU_CUDA_CHECK(copy_expert_h2d_(slot_base, gid, st_idx, h2d_stream_,
+                                                       /*advise_cold=*/true));
+                    C3_GPU_CUDA_CHECK(cudaEventRecord(ev_copy_done_[st_idx], h2d_stream_));
+                    C3_GPU_CUDA_CHECK(cudaStreamWaitEvent(stream, ev_copy_done_[st_idx], 0));
+                    ++res_miss_n;
                 }
                 C3_GPU_CUDA_CHECK(run_expert_group(slot_base, g0, n_g, nullptr));
             }

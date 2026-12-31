@@ -244,9 +244,13 @@ __global__ void c3_ggml_iq4_nl_dequant_bf16_kernel(const uint8_t* __restrict__ p
                             (static_cast<uint16_t>(__ldg(blk + 1)) << 8);
     const float d = __half2float(__ushort_as_half(d_bits));
     const uint8_t p = __ldg(blk + 2 + j);
+    const int lane = threadIdx.x & 31;
+    const float lut_reg = (lane < 16) ? static_cast<float>(kC3DevIq4nlValues[lane]) : 0.0f;
+    const float w0 = __shfl_sync(0xFFFFFFFFu, lut_reg, static_cast<int>(p & 0x0Fu)) * d;
+    const float w1 = __shfl_sync(0xFFFFFFFFu, lut_reg, static_cast<int>(p >> 4)) * d;
     __nv_bfloat16* dst = out + static_cast<size_t>(row) * cols + b * kC3GgmlIQ4NLGroupSize;
-    dst[j]      = __float2bfloat16(static_cast<float>(kC3DevIq4nlValues[p & 0x0Fu]) * d);
-    dst[j + 16] = __float2bfloat16(static_cast<float>(kC3DevIq4nlValues[p >> 4]) * d);
+    dst[j]      = __float2bfloat16(w0);
+    dst[j + 16] = __float2bfloat16(w1);
 }
 
 // ---- Host launcher definitions ----

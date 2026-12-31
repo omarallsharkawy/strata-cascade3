@@ -95,6 +95,10 @@ bool c3_gpu_bridge_attach_mmap_experts(C3GpuBridge engine, const uint8_t* const*
     return engine != nullptr && impl(engine).attach_mmap_experts(up_ptrs, down_ptrs, count);
 }
 
+void c3_gpu_bridge_set_mmap_backing(C3GpuBridge engine, int fd, const uint8_t* base) {
+    if (engine != nullptr) impl(engine).set_mmap_backing(fd, base);
+}
+
 size_t c3_gpu_bridge_expert_bytes(C3GpuBridge engine) {
     return engine == nullptr ? 0 : impl(engine).expert_bytes();
 }

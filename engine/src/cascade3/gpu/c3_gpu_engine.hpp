@@ -1137,6 +1137,8 @@ public:
     // Attaches zero-copy mmap expert pointers (low_ram_experts mode).
     bool attach_mmap_experts(const uint8_t* const* up_ptrs, const uint8_t* const* down_ptrs,
                              int count);
+    // Supplies POSIX fd + mmap base for exclusive VRAM (+) Linux page-cache eviction.
+    void set_mmap_backing(int fd, const uint8_t* base);
 
     // ---- Phase 3: DFlash2 speculative decoding + fast device-side Mamba-2 rollback ----
     bool spec_load_dflash2(const std::string& gguf_path, int causal_override, std::string& err);
@@ -1214,8 +1216,10 @@ private:
                             const float* d_x_f32, float* d_out, int rows, int cols, int n_tokens,
                             cudaStream_t stream);
     cudaError_t lm_head_gemv_(cudaStream_t stream);
+    cudaError_t stage_host_embed_decode_(int token);
     cudaError_t load_host_embed_decode_(int token, cudaStream_t stream);
     cudaError_t load_host_embed_chunk_(const int* tokens, int C, cudaStream_t stream);
+    void advise_expert_resident_(int gid);
     cudaError_t spec_push_taps_dev_(int pos0, int n_tokens, cudaStream_t stream);
     void spec_destroy_();
 
@@ -1344,11 +1348,15 @@ private:
 
     // The expert cache: the VRAM pool and the backing store (pinned full store OR low-RAM
     // mmap pointers + 2x expert_bytes_ pinned staging buffers), plus the pinned readback stage.
+    static constexpr int kMaxMissStage = 6;
     uint8_t* d_expert_pool_ = nullptr;   // [resident_slots_ * expert_bytes_]
     uint8_t* h_expert_store_ = nullptr;  // pinned [total_experts_ * expert_bytes_] (null in low_ram_experts)
-    uint8_t* h_expert_stage_[2] = {nullptr, nullptr};  // pinned [2][expert_bytes_] for low_ram_experts
+    uint8_t* h_expert_stage_[kMaxMissStage] = {};      // pinned [6][expert_bytes_] for low_ram_experts
     std::vector<const uint8_t*> mmap_up_ptrs_;         // [total_experts_] direct mmap up ptrs
     std::vector<const uint8_t*> mmap_down_ptrs_;       // [total_experts_] direct mmap down ptrs
+    int mmap_fd_ = -1;
+    const uint8_t* mmap_base_ = nullptr;
+    std::vector<uint8_t> vram_hot_hits_;               // [total_experts_] VRAM hit count for exclusive page cache
     __nv_bfloat16* d_trunk_dequant_scratch_ = nullptr; // [kInProjRows * d_model] for compact_trunk prefill
     float* h_embed_row_ = nullptr;                     // pinned [d_model] for host token_embd decode
     float* h_embed_chunk_ = nullptr;                   // pinned [max_chunk_ * d_model] for host embed prefill
@@ -1399,7 +1407,7 @@ private:
     __nv_bfloat16* d_moe_dequant_up_ = nullptr;    // [kMoeIntermediate * d_model]
     __nv_bfloat16* d_moe_dequant_down_ = nullptr;  // [d_model * kMoeIntermediate]
     cudaStream_t h2d_stream_ = nullptr;
-    cudaEvent_t ev_copy_done_[2] = {nullptr, nullptr};
+    cudaEvent_t ev_copy_done_[kMaxMissStage] = {};
     cudaEvent_t ev_comp_done_[2] = {nullptr, nullptr};
 
     // ---- the decode CUDA Graphs' state (STRATA_C3_CUDA_GRAPHS) ----
