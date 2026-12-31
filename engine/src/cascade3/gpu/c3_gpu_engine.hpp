@@ -1423,6 +1423,7 @@ private:
     float* d_spec_ssm_ = nullptr;       // [n_mamba * kSsmStatePerSlot] (~46.0 MiB)
     float* d_spec_ip_ = nullptr;        // [n_mamba * 8 * kInProjRows] (~7.6 MiB)
     float* d_spec_taps_ = nullptr;      // [spec_taps_cap_ * spec_n_taps_ * d_model]
+    float* d_spec_logits_ = nullptr;    // [8 * kC3GpuVocab] (4.0 MiB, batched Q8_0 lm_head)
     int* h_spec_verify_ = nullptr;      // pinned [8 * 2] (argmax + nonfinite per verify pos)
     int spec_taps_cap_ = 0;
     int spec_n_taps_ = 0;

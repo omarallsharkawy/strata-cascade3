@@ -5122,6 +5122,7 @@ void C3GpuEngine::spec_destroy_() {
     if (d_spec_ssm_ != nullptr) { cudaFree(d_spec_ssm_); d_spec_ssm_ = nullptr; }
     if (d_spec_ip_ != nullptr) { cudaFree(d_spec_ip_); d_spec_ip_ = nullptr; }
     if (d_spec_taps_ != nullptr) { cudaFree(d_spec_taps_); d_spec_taps_ = nullptr; }
+    if (d_spec_logits_ != nullptr) { cudaFree(d_spec_logits_); d_spec_logits_ = nullptr; }
     if (h_spec_verify_ != nullptr) { cudaFreeHost(h_spec_verify_); h_spec_verify_ = nullptr; }
     spec_taps_cap_ = 0;
     spec_n_taps_ = 0;
@@ -5194,6 +5195,8 @@ bool C3GpuEngine::spec_load_dflash2(const std::string& gguf_path, int causal_ove
         (size_t)n_mamba_ * (size_t)spec::kC3Df2MaxBlock * (size_t)D::kInProjRows * sizeof(float);
     const size_t taps_b =
         (size_t)spec_taps_cap_ * (size_t)spec_n_taps_ * (size_t)A::kDModel * sizeof(float);
+    const size_t logits_b =
+        (size_t)spec::kC3Df2MaxBlock * (size_t)kC3GpuVocab * sizeof(float);
 
     auto alloc_spec = [&](void** p, size_t bytes) -> bool {
         if (bytes == 0) { *p = nullptr; return true; }
@@ -5211,6 +5214,7 @@ bool C3GpuEngine::spec_load_dflash2(const std::string& gguf_path, int causal_ove
         !alloc_spec(reinterpret_cast<void**>(&d_spec_ssm_), ssm_b) ||
         !alloc_spec(reinterpret_cast<void**>(&d_spec_ip_), ip_b) ||
         !alloc_spec(reinterpret_cast<void**>(&d_spec_taps_), taps_b) ||
+        !alloc_spec(reinterpret_cast<void**>(&d_spec_logits_), logits_b) ||
         cudaHostAlloc(reinterpret_cast<void**>(&h_spec_verify_),
                       sizeof(int) * (size_t)spec::kC3Df2MaxBlock * 2u,
                       cudaHostAllocDefault) != cudaSuccess) {
@@ -5279,15 +5283,26 @@ cudaError_t C3GpuEngine::spec_draft(int slot, int pos, int anchor, int n_draft, 
 
     // Score each draft position with the target's shared lm_head (Q8_0 or BF16) + GPU top-K.
     const float* d_draft_h = dflash2_->dev_draft_hidden();
-    for (int i = 0; i < n_draft; ++i) {
-        C3_GPU_CUDA_CHECK(cudaMemcpyAsync(d_x_norm_, d_draft_h + (size_t)i * (size_t)d_model,
-                                          sizeof(float) * (size_t)d_model,
-                                          cudaMemcpyDeviceToDevice, stream));
-        if (!weights_.lm_head_is_q8_0) {
-            C3_GPU_CUDA_CHECK(c3_gpu_launch_f32_to_bf16(d_x_norm_, d_x_bf16_, d_model, stream));
+    if (weights_.lm_head_is_q8_0 != 0 && d_spec_logits_ != nullptr && n_draft <= 8) {
+        // 1-pass batched Q8_0 lm_head GEMM (reads 357 MiB weights ONCE across all n_draft rows).
+        C3_GPU_CUDA_CHECK(quant::c3_ggml_q8_0_cuda_gemm_small(
+            reinterpret_cast<const uint8_t*>(weights_.lm_head), d_draft_h, d_spec_logits_,
+            d_model, kC3GpuVocab, n_draft, stream));
+        for (int i = 0; i < n_draft; ++i) {
+            C3_GPU_CUDA_CHECK(dflash2_->select_topk_row_dev(
+                i, d_spec_logits_ + (size_t)i * (size_t)kC3GpuVocab, kC3GpuVocab, stream));
         }
-        C3_GPU_CUDA_CHECK(lm_head_gemv_(stream));
-        C3_GPU_CUDA_CHECK(dflash2_->select_topk_row_dev(i, d_logits_, kC3GpuVocab, stream));
+    } else {
+        for (int i = 0; i < n_draft; ++i) {
+            C3_GPU_CUDA_CHECK(cudaMemcpyAsync(d_x_norm_, d_draft_h + (size_t)i * (size_t)d_model,
+                                              sizeof(float) * (size_t)d_model,
+                                              cudaMemcpyDeviceToDevice, stream));
+            if (!weights_.lm_head_is_q8_0) {
+                C3_GPU_CUDA_CHECK(c3_gpu_launch_f32_to_bf16(d_x_norm_, d_x_bf16_, d_model, stream));
+            }
+            C3_GPU_CUDA_CHECK(lm_head_gemv_(stream));
+            C3_GPU_CUDA_CHECK(dflash2_->select_topk_row_dev(i, d_logits_, kC3GpuVocab, stream));
+        }
     }
 
     // Finish Markov bigram selection on host RAM (<10 KiB D2H, <0.02 ms).
@@ -5316,28 +5331,55 @@ cudaError_t C3GpuEngine::spec_verify_chunk(int slot, const int* tokens, int n_to
 
     // 3. Score all n_tokens positions through final_norm + lm_head.
     const int d_model = A::kDModel;
-    for (int j = 0; j < n_tokens; ++j) {
-        C3_GPU_CUDA_CHECK(cudaMemcpyAsync(d_x_, d_x_chunk_ + (size_t)j * (size_t)d_model,
-                                          sizeof(float) * (size_t)d_model,
-                                          cudaMemcpyDeviceToDevice, stream));
-        C3_GPU_CUDA_CHECK(c3_gpu_launch_rmsnorm(d_x_, weights_.final_norm, d_x_norm_, d_model,
-                                                C3Mamba2Dims::kRmsEps, stream));
-        if (!weights_.lm_head_is_q8_0) {
-            C3_GPU_CUDA_CHECK(c3_gpu_launch_f32_to_bf16(d_x_norm_, d_x_bf16_, d_model, stream));
-        }
-        C3_GPU_CUDA_CHECK(lm_head_gemv_(stream));
+    if (weights_.lm_head_is_q8_0 != 0 && d_spec_logits_ != nullptr && n_tokens <= 8) {
+        // 1-pass batched RMSNorm + Q8_0 lm_head GEMM (up to 8x less lm_head memory traffic).
+        C3_GPU_CUDA_CHECK(c3_gpu_launch_rmsnorm_batch(
+            d_x_chunk_, weights_.final_norm, d_x_norm_chunk_, d_model, C3Mamba2Dims::kRmsEps,
+            n_tokens, stream));
+        C3_GPU_CUDA_CHECK(quant::c3_ggml_q8_0_cuda_gemm_small(
+            reinterpret_cast<const uint8_t*>(weights_.lm_head), d_x_norm_chunk_, d_spec_logits_,
+            d_model, kC3GpuVocab, n_tokens, stream));
         if (greedy_only) {
-            C3_GPU_CUDA_CHECK(c3_gpu_launch_argmax(d_logits_, kC3GpuVocab, d_argmax_partials_,
-                                                   argmax_blocks_, d_argmax_out_,
-                                                   d_logits_nonfinite_, stream));
-            C3_GPU_CUDA_CHECK(cudaMemcpyAsync(h_spec_verify_ + j * 2, d_argmax_out_, sizeof(int),
-                                              cudaMemcpyDeviceToHost, stream));
-            C3_GPU_CUDA_CHECK(cudaMemcpyAsync(h_spec_verify_ + j * 2 + 1, d_logits_nonfinite_,
-                                              sizeof(int), cudaMemcpyDeviceToHost, stream));
+            for (int j = 0; j < n_tokens; ++j) {
+                const float* row_logits = d_spec_logits_ + (size_t)j * (size_t)kC3GpuVocab;
+                C3_GPU_CUDA_CHECK(c3_gpu_launch_argmax(row_logits, kC3GpuVocab, d_argmax_partials_,
+                                                       argmax_blocks_, d_argmax_out_,
+                                                       d_logits_nonfinite_, stream));
+                C3_GPU_CUDA_CHECK(cudaMemcpyAsync(h_spec_verify_ + j * 2, d_argmax_out_, sizeof(int),
+                                                  cudaMemcpyDeviceToHost, stream));
+                C3_GPU_CUDA_CHECK(cudaMemcpyAsync(h_spec_verify_ + j * 2 + 1, d_logits_nonfinite_,
+                                                  sizeof(int), cudaMemcpyDeviceToHost, stream));
+            }
         } else {
             C3_GPU_CUDA_CHECK(cudaMemcpyAsync(
-                out_logits_host + (size_t)j * (size_t)kC3GpuVocab, d_logits_,
-                sizeof(float) * (size_t)kC3GpuVocab, cudaMemcpyDeviceToHost, stream));
+                out_logits_host, d_spec_logits_,
+                sizeof(float) * (size_t)n_tokens * (size_t)kC3GpuVocab,
+                cudaMemcpyDeviceToHost, stream));
+        }
+    } else {
+        for (int j = 0; j < n_tokens; ++j) {
+            C3_GPU_CUDA_CHECK(cudaMemcpyAsync(d_x_, d_x_chunk_ + (size_t)j * (size_t)d_model,
+                                              sizeof(float) * (size_t)d_model,
+                                              cudaMemcpyDeviceToDevice, stream));
+            C3_GPU_CUDA_CHECK(c3_gpu_launch_rmsnorm(d_x_, weights_.final_norm, d_x_norm_, d_model,
+                                                    C3Mamba2Dims::kRmsEps, stream));
+            if (!weights_.lm_head_is_q8_0) {
+                C3_GPU_CUDA_CHECK(c3_gpu_launch_f32_to_bf16(d_x_norm_, d_x_bf16_, d_model, stream));
+            }
+            C3_GPU_CUDA_CHECK(lm_head_gemv_(stream));
+            if (greedy_only) {
+                C3_GPU_CUDA_CHECK(c3_gpu_launch_argmax(d_logits_, kC3GpuVocab, d_argmax_partials_,
+                                                       argmax_blocks_, d_argmax_out_,
+                                                       d_logits_nonfinite_, stream));
+                C3_GPU_CUDA_CHECK(cudaMemcpyAsync(h_spec_verify_ + j * 2, d_argmax_out_, sizeof(int),
+                                                  cudaMemcpyDeviceToHost, stream));
+                C3_GPU_CUDA_CHECK(cudaMemcpyAsync(h_spec_verify_ + j * 2 + 1, d_logits_nonfinite_,
+                                                  sizeof(int), cudaMemcpyDeviceToHost, stream));
+            } else {
+                C3_GPU_CUDA_CHECK(cudaMemcpyAsync(
+                    out_logits_host + (size_t)j * (size_t)kC3GpuVocab, d_logits_,
+                    sizeof(float) * (size_t)kC3GpuVocab, cudaMemcpyDeviceToHost, stream));
+            }
         }
     }
     C3_GPU_CUDA_CHECK(cudaStreamSynchronize(stream));

@@ -43,24 +43,21 @@ __global__ void c3_df2_iq4_nl_gemm_kernel(const uint8_t* __restrict__ packed,
     const uint8_t* row_base = packed + static_cast<size_t>(row) * rb;
     const int byte_idx = lane & 15;
     const int shift = (lane >= 16) ? 4 : 0;
+    const int lut_reg = (lane < 16) ? static_cast<int>(quant::kC3DevIq4nlValues[lane]) : 0;
 
     float acc[kC3Df2MaxBlock];
 #pragma unroll
     for (int t = 0; t < kC3Df2MaxBlock; ++t) acc[t] = 0.0f;
 
+#pragma unroll 4
     for (int b = 0; b < nb; ++b) {
         const uint8_t* blk = row_base + static_cast<size_t>(b) * quant::kC3GgmlIQ4NLGroupBytes;
-        float d = 0.0f;
-        if (lane == 0) {
-            const uint16_t bits = static_cast<uint16_t>(__ldg(blk)) |
-                                  (static_cast<uint16_t>(__ldg(blk + 1)) << 8);
-            d = __half2float(__ushort_as_half(bits));
-        }
-        d = __shfl_sync(0xFFFFFFFFu, d, 0);
+        const uint16_t bits = __ldg(reinterpret_cast<const uint16_t*>(blk));
+        const float d = __half2float(__ushort_as_half(bits));
 
         const uint8_t packed_byte = __ldg(blk + 2 + byte_idx);
-        const uint8_t idx = (packed_byte >> shift) & 0x0Fu;
-        const float w = static_cast<float>(quant::kC3DevIq4nlValues[idx]) * d;
+        const int idx = static_cast<int>((packed_byte >> shift) & 0x0Fu);
+        const float w = static_cast<float>(__shfl_sync(0xFFFFFFFFu, lut_reg, idx)) * d;
         const int col = b * quant::kC3GgmlIQ4NLGroupSize + lane;
 
 #pragma unroll
