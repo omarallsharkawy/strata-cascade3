@@ -2449,8 +2449,7 @@ cudaError_t C3GpuEngine::init(const C3GpuConfig& cfg, int resident_expert_slots,
                 alloc_dev_((void**)&d_kvq_scale_, c3_kvq_scale_bytes(cfg_.n_slots, kv_tier_)));
         }
         if (resident_slots_ > 0)
-            C3_GPU_CUDA_CHECK(alloc_dev_((void**)&d_expert_pool_,
-                                         (size_t)resident_slots_ * expert_bytes_));
+            C3_GPU_CUDA_CHECK(alloc_pool_split_(resident_slots_));
         // The chunked prefill's scratch, sized for max_chunk_ tokens (the per-token
         // accounting is plan::kC3PrefillChunkScratchPerToken's comment).
         C3_GPU_CUDA_CHECK(alloc_chunk_scratch_(max_chunk_));
@@ -2855,7 +2854,7 @@ void C3GpuEngine::destroy() {
                         (void*)d_logits_nonfinite_, d_mamba_conv_,
                         (void*)d_sample_state_, (void*)d_sample_cand_,
                         d_mamba_ssm_,  (void*)d_kv_, (void*)d_kvq_data_, (void*)d_kvq_scale_,
-                        (void*)d_expert_pool_,
+                        (void*)d_expert_pool_, (void*)d_expert_pool_ext_,
                         (void*)d_tok_chunk_, (void*)d_x_chunk_, (void*)d_x_norm_chunk_,
                         (void*)d_x_bf16_chunk_, (void*)d_ip_chunk_, (void*)d_conv_out_chunk_,
                         (void*)d_dt_chunk_, (void*)d_decay_chunk_, (void*)d_y_chunk_,
@@ -2903,6 +2902,9 @@ void C3GpuEngine::destroy() {
     kv_tier_ = 0;
     kv_rate_ = 0;
     d_expert_pool_ = nullptr;
+    d_expert_pool_ext_ = nullptr;
+    base_pool_slots_ = 0;
+    ext_pool_slots_ = 0;
     d_tok_chunk_ = nullptr;
     d_x_chunk_ = nullptr;
     d_x_norm_chunk_ = nullptr;
@@ -3066,7 +3068,7 @@ static void c3_fadvise_dontneed_range(int fd, const uint8_t* base, const uint8_t
 #endif
 }
 
-void C3GpuEngine::advise_expert_resident_(int gid) {
+void C3GpuEngine::advise_expert_resident_(int gid, bool immediate) {
     // When Tier-2 permanent pinned RAM cache is active, Tier-2 already drops its own
     // never-evicted pages from Linux page cache; never drop Tier-1 VRAM experts from
     // page cache so VRAM LRU evictions never double-evict back to NVMe SSD!
@@ -3080,16 +3082,64 @@ void C3GpuEngine::advise_expert_resident_(int gid) {
     }();
     if (!excl_cache) return;
     uint8_t& hits = vram_hot_hits_[static_cast<size_t>(gid)];
-    if (hits < 255u) ++hits;
-    if (hits == 3u) {
-        // Proven hot in VRAM: drop duplicate clean pages from Linux's RAM page cache so
-        // non-VRAM cold experts stay 100% RAM-resident with zero NVMe disk thrashing.
+    bool drop_now = false;
+    if (immediate) {
+        if (hits < 3u) {
+            hits = 3u;
+            drop_now = true;
+        }
+    } else {
+        if (hits < 255u) ++hits;
+        if (hits == 3u) drop_now = true;
+    }
+    if (drop_now) {
+        // Proven hot or permanent in VRAM: drop duplicate clean pages from Linux's RAM
+        // page cache so non-VRAM cold experts stay 100% RAM-resident with zero NVMe thrash.
         const size_t down_bytes = expert_bytes_ - expert_up_bytes_;
         c3_fadvise_dontneed_range(mmap_fd_, mmap_base_, mmap_up_ptrs_[static_cast<size_t>(gid)],
                                   expert_up_bytes_);
         c3_fadvise_dontneed_range(mmap_fd_, mmap_base_, mmap_down_ptrs_[static_cast<size_t>(gid)],
                                   down_bytes);
     }
+}
+
+cudaError_t C3GpuEngine::alloc_pool_split_(int total_slots) {
+    free_pool_all_();
+    if (total_slots <= 0) return cudaSuccess;
+    int ext_want = 0;
+    if (max_chunk_ == plan::kC3PrefillChunkDefault && total_slots >= 512) {
+        ext_want = std::min(total_slots / 3, 320);
+    }
+    int base_want = total_slots - ext_want;
+    if (base_want > 0) {
+        const cudaError_t rc = alloc_dev_clean_((void**)&d_expert_pool_,
+                                                (size_t)base_want * expert_bytes_);
+        if (rc != cudaSuccess) return rc;
+        base_pool_slots_ = base_want;
+    }
+    if (ext_want > 0) {
+        const cudaError_t rc = alloc_dev_clean_((void**)&d_expert_pool_ext_,
+                                                (size_t)ext_want * expert_bytes_);
+        if (rc != cudaSuccess) {
+            free_pool_all_();
+            return rc;
+        }
+        ext_pool_slots_ = ext_want;
+    }
+    resident_slots_ = base_pool_slots_ + ext_pool_slots_;
+    return cudaSuccess;
+}
+
+void C3GpuEngine::free_pool_all_() {
+    if (d_expert_pool_ext_ != nullptr) {
+        free_dev_((void**)&d_expert_pool_ext_, (size_t)ext_pool_slots_ * expert_bytes_);
+        ext_pool_slots_ = 0;
+    }
+    if (d_expert_pool_ != nullptr) {
+        free_dev_((void**)&d_expert_pool_, (size_t)base_pool_slots_ * expert_bytes_);
+        base_pool_slots_ = 0;
+    }
+    resident_slots_ = 0;
 }
 
 static void c3_madvise_dontneed_range(const uint8_t* ptr, size_t len) {
@@ -3250,7 +3300,7 @@ cudaError_t C3GpuEngine::preload_expert_vram(int gid, cudaStream_t stream) {
     }
     ++perf_.expert_misses;
     perf_.h2d_bytes += expert_bytes_;
-    C3_GPU_CUDA_CHECK(copy_expert_h2d_(d_expert_pool_ + (size_t)acq.slot * expert_bytes_, gid, 0,
+    C3_GPU_CUDA_CHECK(copy_expert_h2d_(pool_slot_ptr_(acq.slot), gid, 0,
                                        stream, /*advise_cold=*/true));
     return cudaStreamSynchronize(stream);
 }
@@ -3466,8 +3516,7 @@ cudaError_t C3GpuEngine::ensure_kv_capacity_(int slot, int need, cudaStream_t st
     const size_t pool_before_bytes = (size_t)pool_before * expert_bytes_;
     const auto rebuild_pool = [&]() {
         size_t rebuilt = pool_before_bytes / expert_bytes_;
-        while (rebuilt > 0 &&
-               alloc_dev_clean_((void**)&d_expert_pool_, rebuilt * expert_bytes_) != cudaSuccess)
+        while (rebuilt > 0 && alloc_pool_split_((int)rebuilt) != cudaSuccess)
             --rebuilt;
         lru_.reset((int)rebuilt, total_experts_);
         resident_slots_ = (int)rebuilt;
@@ -3497,8 +3546,7 @@ cudaError_t C3GpuEngine::ensure_kv_capacity_(int slot, int need, cudaStream_t st
             return settle;  // the request errors; the pool stays, serving continues
         }
         lru_.reset(0, total_experts_);
-        free_dev_((void**)&d_expert_pool_, pool_before_bytes);
-        resident_slots_ = 0;
+        free_pool_all_();
         pool_freed_early = true;
         alloc_rc = alloc_new_buffers();
         std::fprintf(stderr,
@@ -3566,8 +3614,7 @@ cudaError_t C3GpuEngine::ensure_kv_capacity_(int slot, int need, cudaStream_t st
         pool_freed_early ? pool_before_bytes : (size_t)resident_slots_ * expert_bytes_;
     if (!pool_freed_early) {
         lru_.reset(0, total_experts_);
-        free_dev_((void**)&d_expert_pool_, old_pool_bytes);
-        resident_slots_ = 0;
+        free_pool_all_();
     }
     if (cfg_.kv_dtype == C3KvDtype::BF16) {
         free_dev_((void**)&d_kv_, old_bf16_bytes);
@@ -3583,8 +3630,7 @@ cudaError_t C3GpuEngine::ensure_kv_capacity_(int slot, int need, cudaStream_t st
     const size_t tier_delta = (size_t)(new_tier - old_tier) * kv_rate_ * slots;
     size_t pool_slots = old_pool_bytes > tier_delta ? (old_pool_bytes - tier_delta) / expert_bytes_ : 0;
     if (pool_slots > (size_t)total_experts_) pool_slots = (size_t)total_experts_;
-    while (pool_slots > 0 &&
-           alloc_dev_clean_((void**)&d_expert_pool_, pool_slots * expert_bytes_) != cudaSuccess)
+    while (pool_slots > 0 && alloc_pool_split_((int)pool_slots) != cudaSuccess)
         --pool_slots;
     lru_.reset((int)pool_slots, total_experts_);
     resident_slots_ = (int)pool_slots;
@@ -3697,18 +3743,21 @@ int C3GpuEngine::set_prefill_chunk(int target_chunk, uint64_t reserve_bytes, cud
 
     const int old_chunk = max_chunk_;
     const int old_slots = resident_slots_;
-    const size_t old_pool_bytes = (size_t)old_slots * expert_bytes_;
+    const int kept_before = lru_.resident_count();
 
-    if (d_expert_pool_ != nullptr) {
-        lru_.reset(0, total_experts_);
-        free_dev_((void**)&d_expert_pool_, old_pool_bytes);
-        resident_slots_ = 0;
+    // Non-wiping elastic resize: release ONLY the elastic tail pool (d_expert_pool_ext_),
+    // preserving ALL warm experts inside the permanent base pool (d_expert_pool_)!
+    if (d_expert_pool_ext_ != nullptr) {
+        lru_.resize_preserve(base_pool_slots_);
+        free_dev_((void**)&d_expert_pool_ext_, (size_t)ext_pool_slots_ * expert_bytes_);
+        ext_pool_slots_ = 0;
+        resident_slots_ = base_pool_slots_;
     }
     free_chunk_scratch_();
 
     const int cands[] = {4096, 2048, 1024, 512};
     int chosen = plan::kC3PrefillChunkDefault;
-    size_t pool_slots = 0;
+    size_t ext_slots = 0;
     bool ok = false;
     for (int cand : cands) {
         if (cand > target_chunk) continue;
@@ -3727,16 +3776,17 @@ int C3GpuEngine::set_prefill_chunk(int target_chunk, uint64_t reserve_bytes, cud
             static_cast<uint64_t>(free_b) > reserve_bytes
                 ? static_cast<uint64_t>(free_b) - reserve_bytes
                 : 0u;
-        size_t slots = expert_bytes_ > 0 ? static_cast<size_t>(room / expert_bytes_) : 0u;
-        if (slots > static_cast<size_t>(total_experts_)) slots = static_cast<size_t>(total_experts_);
-        // For burst chunks (>512), require >= 256 VRAM expert slots so KV growth and hot
-        // routing never get starved; otherwise step down to the next smaller chunk cleanly.
-        if (cand > plan::kC3PrefillChunkDefault && total_experts_ > 0 && slots < 256u) {
+        const size_t max_ext =
+            total_experts_ > base_pool_slots_ ? (size_t)(total_experts_ - base_pool_slots_) : 0u;
+        size_t es = expert_bytes_ > 0 ? static_cast<size_t>(room / expert_bytes_) : 0u;
+        if (es > max_ext) es = max_ext;
+        if (cand > plan::kC3PrefillChunkDefault && total_experts_ > 0 &&
+            (size_t)base_pool_slots_ + es < 256u) {
             free_chunk_scratch_();
             continue;
         }
         chosen = cand;
-        pool_slots = slots;
+        ext_slots = es;
         ok = true;
         break;
     }
@@ -3750,8 +3800,9 @@ int C3GpuEngine::set_prefill_chunk(int target_chunk, uint64_t reserve_bytes, cud
                 static_cast<uint64_t>(free_b) > reserve_bytes
                     ? static_cast<uint64_t>(free_b) - reserve_bytes
                     : 0u;
-            pool_slots = std::min<size_t>(static_cast<size_t>(room / expert_bytes_),
-                                          static_cast<size_t>(total_experts_));
+            const size_t max_ext =
+                total_experts_ > base_pool_slots_ ? (size_t)(total_experts_ - base_pool_slots_) : 0u;
+            ext_slots = std::min<size_t>(static_cast<size_t>(room / expert_bytes_), max_ext);
         }
     }
 
@@ -3764,7 +3815,6 @@ int C3GpuEngine::set_prefill_chunk(int target_chunk, uint64_t reserve_bytes, cud
     if (cudaHostAlloc((void**)&h_stage_chunk_, new_stage_ints * sizeof(int),
                       cudaHostAllocDefault) != cudaSuccess) {
         cudaGetLastError();
-        // Emergency fallback to 512 if host pinning failed
         free_chunk_scratch_();
         chosen = plan::kC3PrefillChunkDefault;
         max_chunk_ = chosen;
@@ -3783,17 +3833,19 @@ int C3GpuEngine::set_prefill_chunk(int target_chunk, uint64_t reserve_bytes, cud
                       cudaHostAllocDefault);
     }
 
-    while (pool_slots > 0 &&
-           alloc_dev_clean_((void**)&d_expert_pool_, pool_slots * expert_bytes_) != cudaSuccess) {
+    while (ext_slots > 0 &&
+           alloc_dev_clean_((void**)&d_expert_pool_ext_, ext_slots * expert_bytes_) != cudaSuccess) {
         cudaGetLastError();
-        --pool_slots;
+        --ext_slots;
     }
-    lru_.reset((int)pool_slots, total_experts_);
-    resident_slots_ = (int)pool_slots;
+    ext_pool_slots_ = (int)ext_slots;
+    resident_slots_ = base_pool_slots_ + ext_pool_slots_;
+    lru_.resize_preserve(resident_slots_);
     max_chunk_ = chosen;
     invalidate_graphs_();
-    std::fprintf(stderr, "[c3] elastic chunk %d -> %d (pool %d -> %zu slots)\n",
-                 old_chunk, chosen, old_slots, pool_slots);
+    std::fprintf(stderr,
+                 "[c3] elastic chunk %d -> %d (pool %d -> %d slots, preserved %d/%d warm experts)\n",
+                 old_chunk, chosen, old_slots, resident_slots_, lru_.resident_count(), kept_before);
     return max_chunk_;
 }
 
@@ -4080,7 +4132,7 @@ cudaError_t C3GpuEngine::run_expert_section_(int slot, int moe_idx, cudaStream_t
             const int gid = expert_gid(moe_idx, h_stage_[k]);
             const C3GpuExpertLru::Acquired acq = lru_.acquire(gid);
             if (acq.slot < 0) return cudaErrorInvalidValue;
-            uint8_t* slot_base = d_expert_pool_ + (size_t)acq.slot * expert_bytes_;
+            uint8_t* slot_base = pool_slot_ptr_(acq.slot);
             if (acq.hit) {
                 ++perf_.expert_hits;
             } else {
@@ -4214,8 +4266,7 @@ cudaError_t C3GpuEngine::run_expert_section_(int slot, int moe_idx, cudaStream_t
             quant::C3Q4BatchedPtrs up_ptrs{};     // the tail past n_hits is never read
             quant::C3Q4BatchedPtrs down_ptrs{};
             for (int h = 0; h < n_hits; ++h) {
-                const uint8_t* slot_base =
-                    d_expert_pool_ + (size_t)hit_slot[hit_k[h]] * expert_bytes_;
+                const uint8_t* slot_base = pool_slot_ptr_(hit_slot[hit_k[h]]);
                 up_ptrs.ptr[h] = slot_base;       // the up matrix starts the slot
                 up_ptrs.row_idx[h] = h;           // the activation row the down pass reads
                 down_ptrs.ptr[h] = slot_base + expert_up_bytes_;
@@ -4259,7 +4310,7 @@ cudaError_t C3GpuEngine::run_expert_section_(int slot, int moe_idx, cudaStream_t
         } else {
             for (int h = 0; h < n_hits; ++h)
                 C3_GPU_CUDA_CHECK(run_expert_k(
-                    d_expert_pool_ + (size_t)hit_slot[hit_k[h]] * expert_bytes_, hit_k[h]));
+                    pool_slot_ptr_(hit_slot[hit_k[h]]), hit_k[h]));
         }
         // ... and the shared expert rides along on stream while misses stage & H2D!
         C3_GPU_CUDA_CHECK(run_shared_expert());
@@ -4268,12 +4319,12 @@ cudaError_t C3GpuEngine::run_expert_section_(int slot, int moe_idx, cudaStream_t
         for (int m = 0; m < n_miss; ++m) {
             const int k = miss_k[m];
             C3_GPU_CUDA_CHECK(copy_expert_h2d_(
-                d_expert_pool_ + (size_t)miss_slot[m] * expert_bytes_, gids[k], m,
+                pool_slot_ptr_(miss_slot[m]), gids[k], m,
                 h2d_stream_, /*advise_cold=*/true));
             C3_GPU_CUDA_CHECK(cudaEventRecord(ev_copy_done_[m], h2d_stream_));
             C3_GPU_CUDA_CHECK(cudaStreamWaitEvent(stream, ev_copy_done_[m], 0));
             C3_GPU_CUDA_CHECK(run_expert_k(
-                d_expert_pool_ + (size_t)miss_slot[m] * expert_bytes_, k));
+                pool_slot_ptr_(miss_slot[m]), k));
         }
         // Cold misses (scan-resistant streaming): ride double-buffered d_prefill_scratch_[0..1]
         // with dedicated pinned staging slots [n_miss .. n_miss + n_cold - 1] (<= 6 total).
@@ -5381,10 +5432,10 @@ cudaError_t C3GpuEngine::prefill_chunk(int slot, const int* tokens, int n_tokens
                 const int gid = group_gid[(size_t)g];
                 const C3GpuExpertLru::Acquired acq = lru_.acquire(gid);
                 if (acq.slot < 0) return cudaErrorInvalidValue;
-                uint8_t* slot_base = d_expert_pool_ + (size_t)acq.slot * expert_bytes_;
+                uint8_t* slot_base = pool_slot_ptr_(acq.slot);
                 if (acq.hit) {
                     ++perf_.expert_hits;
-                    advise_expert_resident_(gid);
+                    advise_expert_resident_(gid, /*immediate=*/true);
                 } else {
                     ++perf_.expert_misses;
                     perf_.h2d_bytes += expert_bytes_;
@@ -5394,6 +5445,11 @@ cudaError_t C3GpuEngine::prefill_chunk(int slot, const int* tokens, int n_tokens
                     }
                     C3_GPU_CUDA_CHECK(copy_expert_h2d_(slot_base, gid, st_idx, h2d_stream_,
                                                        /*advise_cold=*/true));
+                    if (acq.slot < base_pool_slots_) {
+                        // Permanent base VRAM expert: drop clean duplicate pages from Linux
+                        // page cache immediately so all non-VRAM cold experts fit 100% in RAM!
+                        advise_expert_resident_(gid, /*immediate=*/true);
+                    }
                     C3_GPU_CUDA_CHECK(cudaEventRecord(ev_copy_done_[st_idx], h2d_stream_));
                     C3_GPU_CUDA_CHECK(cudaStreamWaitEvent(stream, ev_copy_done_[st_idx], 0));
                     ++res_miss_n;

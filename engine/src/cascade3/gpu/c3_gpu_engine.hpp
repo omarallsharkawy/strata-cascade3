@@ -325,6 +325,30 @@ public:
 
     void clear() { reset(capacity_, total_experts_); }
 
+    // Resize capacity in-place WITHOUT wiping slots [0 .. min(old, new) - 1].
+    // Growing adds empty tail slots; shrinking evicts only slots >= new_capacity.
+    void resize_preserve(int new_capacity) {
+        if (new_capacity < 0) new_capacity = 0;
+        if (new_capacity == capacity_) return;
+        if (new_capacity < capacity_) {
+            for (int s = new_capacity; s < capacity_; ++s) {
+                const int gid = slot_to_gid_[(size_t)s];
+                if (gid >= 0) {
+                    gid_to_slot_.erase(gid);
+                    lru_.erase(slot_lru_[(size_t)s]);
+                }
+            }
+            slot_to_gid_.resize((size_t)new_capacity);
+            pinned_.resize((size_t)new_capacity);
+            slot_lru_.resize((size_t)new_capacity);
+        } else {
+            slot_to_gid_.resize((size_t)new_capacity, -1);
+            pinned_.resize((size_t)new_capacity, 0);
+            slot_lru_.resize((size_t)new_capacity, lru_.end());
+        }
+        capacity_ = new_capacity;
+    }
+
     // The resident gids, least recently used first (the test's view of the order).
     std::vector<int> lru_order() const { return std::vector<int>(lru_.begin(), lru_.end()); }
 
@@ -924,7 +948,7 @@ public:
     }
     // The device bytes of one place in the expert pool (the table's own test reads them back).
     const uint8_t* test_expert_slot(int slot) const {
-        return d_expert_pool_ + (size_t)slot * expert_bytes_;
+        return pool_slot_ptr_(slot);
     }
     // The CPU-miss pool's join probe (the guard test): true when the workers are joined.
     bool test_cpu_miss_idle() const { return cpu_pool_.idle(); }
@@ -1230,7 +1254,14 @@ private:
     cudaError_t stage_host_embed_decode_(int token);
     cudaError_t load_host_embed_decode_(int token, cudaStream_t stream);
     cudaError_t load_host_embed_chunk_(const int* tokens, int C, cudaStream_t stream);
-    void advise_expert_resident_(int gid);
+    void advise_expert_resident_(int gid, bool immediate = false);
+    uint8_t* pool_slot_ptr_(int slot) const {
+        if (slot < base_pool_slots_)
+            return d_expert_pool_ + (size_t)slot * expert_bytes_;
+        return d_expert_pool_ext_ + (size_t)(slot - base_pool_slots_) * expert_bytes_;
+    }
+    cudaError_t alloc_pool_split_(int total_slots);
+    void free_pool_all_();
     cudaError_t spec_push_taps_dev_(int pos0, int n_tokens, cudaStream_t stream);
     void spec_destroy_();
 
@@ -1361,7 +1392,10 @@ private:
     // mmap pointers + 2x expert_bytes_ pinned staging buffers), plus the pinned readback stage.
     static constexpr int kMaxMissStage = 6;
     static constexpr int kPinnedChunkSlots = 16;  // 16 x 4 MiB = 64 MiB chunks for safe cudaHostAlloc
-    uint8_t* d_expert_pool_ = nullptr;   // [resident_slots_ * expert_bytes_]
+    int base_pool_slots_ = 0;            // permanent VRAM expert slots (preserved across elastic chunk resize)
+    int ext_pool_slots_ = 0;             // elastic tail VRAM expert slots (yields to 4096 prefill burst)
+    uint8_t* d_expert_pool_ = nullptr;     // [base_pool_slots_ * expert_bytes_]
+    uint8_t* d_expert_pool_ext_ = nullptr; // [ext_pool_slots_ * expert_bytes_]
     uint8_t* h_expert_store_ = nullptr;  // pinned [total_experts_ * expert_bytes_] (null in low_ram_experts)
     uint8_t* h_expert_stage_[kMaxMissStage] = {};      // pinned [6][expert_bytes_] for low_ram_experts
     std::vector<uint8_t*> h_pinned_chunks_;            // Tier-2 pinned RAM expert pool (64 MiB chunks)
