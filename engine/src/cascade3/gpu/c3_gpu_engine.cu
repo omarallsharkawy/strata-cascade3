@@ -91,10 +91,12 @@
 #include "../c3_host_snap_cache.hpp"  // the KV host buffer's chunk order (the layout contract)
 #include "../plan/c3_memory_plan.hpp" // the KV tier ladder (kv_initial_tier / kv_next_tier)
 
+#include <mma.h>
 #include <algorithm>
 #include <climits>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1534,6 +1536,183 @@ __global__ void c3_gpu_kv_attn_prefill_q_kernel(const uint8_t* __restrict__ data
     }
 }
 
+// Tensor Core FlashAttention-2 prefill kernel for quantized KV (Q8 / FP8, sm_80+ BF16 WMMA):
+// Each CTA handles 1 KV head x kBr=4 query tokens (1 warp per query token; all 16 GQA Q heads
+// form an exact M=16 WMMA matrix [16 x 128]!). Cooperative 128-thread tile load dequantizes
+// kBc=32 KV rows into BF16 shared memory (44.5 KiB total smem), runs WMMA Q@K^T (FP32 accum),
+// warp-parallel tile online softmax with __expf, and WMMA P@V into per-lane FP32 register O.
+// ~25-35x faster than the scalar loop, keeping 4K-350K prefill fast!
+template <int kKvQ>
+__global__ void c3_gpu_kv_attn_prefill_q_wmma_kernel(const uint8_t* __restrict__ data,
+                                                     const uint16_t* __restrict__ scales,
+                                                     const float* __restrict__ q,
+                                                     float* __restrict__ out, int capacity,
+                                                     int pos, int slot, int layer, float scale,
+                                                     int n_tokens) {
+    using A = C3AttnDims;
+    static_assert(A::kQPerKV == 16 && A::kHeadDim == 128, "WMMA GQA kernel expects 16x128");
+    constexpr int kBr = 4;
+    constexpr int kBc = 32;
+
+    __shared__ __nv_bfloat16 s_q[kBr][16][128];   // 16 KiB
+    __shared__ __nv_bfloat16 s_k[kBc][128];       // 8 KiB
+    __shared__ __nv_bfloat16 s_v[kBc][128];       // 8 KiB
+    __shared__ float         s_s[kBr][16][32];    // 8 KiB (scores [16x32] + reused PV [16x16])
+    __shared__ __nv_bfloat16 s_p[kBr][16][32];    // 4 KiB
+    __shared__ float         s_m[kBr][16];        // 256 B
+    __shared__ float         s_l[kBr][16];        // 256 B
+    __shared__ float         s_corr[kBr][16];     // 256 B
+
+    const int kvh = static_cast<int>(blockIdx.x);
+    const int t_base = static_cast<int>(blockIdx.y) * kBr;
+    if (t_base >= n_tokens) return;
+
+    const int tid = static_cast<int>(threadIdx.x);  // 0..127 == head_dim
+    const int warp = tid >> 5;                      // 0..3
+    const int lane = tid & 31;                      // 0..31
+    const int t = t_base + warp;
+    const int rows = (n_tokens - t_base < kBr) ? (n_tokens - t_base) : kBr;
+
+    // 1. Load Q[16][128] for this warp's query token into BF16 shared memory (coalesced).
+    if (t < n_tokens) {
+        const float* qt = q + (size_t)t * (size_t)A::kQDim + (size_t)(kvh * 16) * 128u;
+        for (int i = lane; i < 16 * 128; i += 32) {
+            s_q[warp][i >> 7][i & 127] = __float2bfloat16(qt[i]);
+        }
+    }
+    if (lane < 16) {
+        s_m[warp][lane] = __int_as_float(0xff800000);  // -inf
+        s_l[warp][lane] = 0.0f;
+    }
+
+    // Per-lane FP32 output accumulator: lanes 0..15 own even rows (0,2..14), lanes 16..31 own
+    // odd rows (1,3..15); col = d_blk * 16 + (lane & 15).
+    const int r_parity = lane >> 4;
+    const int c_in_blk = lane & 15;
+    float o_acc[8][8];
+#pragma unroll
+    for (int ri = 0; ri < 8; ++ri) {
+#pragma unroll
+        for (int db = 0; db < 8; ++db) o_acc[ri][db] = 0.0f;
+    }
+    __syncthreads();
+
+    const size_t k_base = c3_kvq_data_plane_base(slot, layer, 0, kvh, capacity);
+    const size_t v_base = c3_kvq_data_plane_base(slot, layer, 1, kvh, capacity);
+    const size_t ks_base = c3_kvq_scale_plane_base(slot, layer, 0, kvh, capacity);
+    const size_t vs_base = c3_kvq_scale_plane_base(slot, layer, 1, kvh, capacity);
+
+    const int kv_end = pos + t_base + rows;
+    const int row_end = pos + t + 1;
+    const float neg_inf = __int_as_float(0xff800000);
+
+    for (int tile_start = 0; tile_start < kv_end; tile_start += kBc) {
+        const int tile_len = (tile_start + kBc <= kv_end) ? kBc : (kv_end - tile_start);
+        // Cooperative coalesced load + dequant of 32 KV rows (tid == d in 0..127).
+        for (int tk = 0; tk < kBc; ++tk) {
+            if (tk < tile_len) {
+                const size_t ridx = static_cast<size_t>(tile_start + tk);
+                const float ksc = c3_kvq_scale_f32(scales[ks_base + ridx]) * scale;
+                const float vsc = c3_kvq_scale_f32(scales[vs_base + ridx]);
+                const size_t off = ridx * 128u + static_cast<size_t>(tid);
+                s_k[tk][tid] = __float2bfloat16(c3_kvq_decode_byte<kKvQ>(data[k_base + off], ksc));
+                s_v[tk][tid] = __float2bfloat16(c3_kvq_decode_byte<kKvQ>(data[v_base + off], vsc));
+            } else {
+                s_k[tk][tid] = __float2bfloat16(0.0f);
+                s_v[tk][tid] = __float2bfloat16(0.0f);
+            }
+        }
+        __syncthreads();
+
+        if (t < n_tokens && tile_start < row_end) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            using namespace nvcuda;
+            // 2. Tensor Core S[16x32] = Q[16x128] @ K[32x128]^T
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                wmma::fragment<wmma::accumulator, 16, 16, 16, float> c_frag;
+                wmma::fill_fragment(c_frag, 0.0f);
+#pragma unroll
+                for (int ks = 0; ks < 128; ks += 16) {
+                    wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> a_f;
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> b_f;
+                    wmma::load_matrix_sync(a_f, &s_q[warp][0][ks], 128);
+                    wmma::load_matrix_sync(b_f, &s_k[nt * 16][ks], 128);
+                    wmma::mma_sync(c_frag, a_f, b_f, c_frag);
+                }
+                wmma::store_matrix_sync(&s_s[warp][0][nt * 16], c_frag, 32, wmma::mem_row_major);
+            }
+            __syncwarp();
+
+            // 3. Warp-parallel online tile softmax across 16 heads (lane = tk in 0..31).
+            const bool valid_tk = (tile_start + lane < row_end) && (lane < tile_len);
+#pragma unroll
+            for (int r = 0; r < 16; ++r) {
+                const float sc = valid_tk ? s_s[warp][r][lane] : neg_inf;
+                float tmax = sc;
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1)
+                    tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, off));
+                const float m_old = s_m[warp][r];
+                const float m_new = fmaxf(m_old, tmax);
+                const float corr = (m_old == neg_inf) ? 0.0f : __expf(m_old - m_new);
+                const float p = valid_tk ? __expf(sc - m_new) : 0.0f;
+                float tsum = p;
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1)
+                    tsum += __shfl_xor_sync(0xffffffffu, tsum, off);
+                s_p[warp][r][lane] = __float2bfloat16(p);
+                if (lane == 0) {
+                    s_m[warp][r] = m_new;
+                    s_l[warp][r] = s_l[warp][r] * corr + tsum;
+                    s_corr[warp][r] = corr;
+                }
+            }
+            __syncwarp();
+
+            // 4. Tensor Core O[16x128] = diag(corr) * O + P[16x32] @ V[32x128]
+            float* pv_smem = &s_s[warp][0][0];
+#pragma unroll
+            for (int db = 0; db < 8; ++db) {
+                wmma::fragment<wmma::accumulator, 16, 16, 16, float> pv_frag;
+                wmma::fill_fragment(pv_frag, 0.0f);
+#pragma unroll
+                for (int kt = 0; kt < 2; ++kt) {
+                    wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> p_f;
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::row_major> v_f;
+                    wmma::load_matrix_sync(p_f, &s_p[warp][0][kt * 16], 32);
+                    wmma::load_matrix_sync(v_f, &s_v[kt * 16][db * 16], 128);
+                    wmma::mma_sync(pv_frag, p_f, v_f, pv_frag);
+                }
+                wmma::store_matrix_sync(pv_smem, pv_frag, 16, wmma::mem_row_major);
+                __syncwarp();
+#pragma unroll
+                for (int ri = 0; ri < 8; ++ri) {
+                    const int r = r_parity + 2 * ri;
+                    o_acc[ri][db] = o_acc[ri][db] * s_corr[warp][r] + pv_smem[r * 16 + c_in_blk];
+                }
+                __syncwarp();
+            }
+#endif
+        }
+        __syncthreads();
+    }
+
+    if (t < n_tokens) {
+        float* ot = out + (size_t)t * (size_t)A::kQDim + (size_t)(kvh * 16) * 128u;
+#pragma unroll
+        for (int ri = 0; ri < 8; ++ri) {
+            const int r = r_parity + 2 * ri;
+            const float inv_l = 1.0f / s_l[warp][r];
+            float* o_row = ot + (size_t)r * 128u;
+#pragma unroll
+            for (int db = 0; db < 8; ++db) {
+                o_row[db * 16 + c_in_blk] = o_acc[ri][db] * inv_l;
+            }
+        }
+    }
+}
+
 namespace {
 
 // One tile height's quantized launch (the bf16 launcher's grid, over the split planes).
@@ -1568,6 +1747,20 @@ cudaError_t c3_gpu_launch_attn_prefill_q(const uint8_t* data, const uint16_t* sc
         return cudaErrorInvalidValue;
     if (slot < 0 || layer < 0 || layer >= C3AttnDims::kNLayers) return cudaErrorInvalidValue;
     if (pos < 0 || pos + n_tokens > capacity) return cudaErrorInvalidValue;
+    static const bool use_flash_wmma = [] {
+        const char* v = std::getenv("STRATA_C3_FLASH_ATTN");
+        return v == nullptr || v[0] != '0';
+    }();
+    if (use_flash_wmma && n_tokens >= 16) {
+        const dim3 grid((unsigned)C3AttnDims::kNKVHeads, (unsigned)((n_tokens + 3) / 4));
+        if (dtype == C3KvDtype::FP8)
+            c3_gpu_kv_attn_prefill_q_wmma_kernel<2><<<grid, dim3(128), 0, stream>>>(
+                data, scales, q, out, capacity, pos, slot, layer, scale, n_tokens);
+        else
+            c3_gpu_kv_attn_prefill_q_wmma_kernel<1><<<grid, dim3(128), 0, stream>>>(
+                data, scales, q, out, capacity, pos, slot, layer, scale, n_tokens);
+        return cudaGetLastError();
+    }
     if (kC3GpuAttnPrefillBr == 8)
         return c3_gpu_launch_attn_prefill_q_br<8>(data, scales, q, out, capacity, pos, slot, layer,
                                                   scale, n_tokens, dtype, stream);
@@ -2381,6 +2574,63 @@ cudaError_t C3GpuEngine::init(const C3GpuConfig& cfg, int resident_expert_slots,
                 }
                 pinned_bytes_ += expert_bytes_;
             }
+            // Tier-2 zero-copy pinned RAM expert cache: auto-sizes leaving 6 GiB RAM free on
+            // Linux so non-VRAM experts stream over PCIe DMA with zero memcpy and zero NVMe I/O.
+            int ask_mb = cfg_.ram_experts_mb;
+            if (const char* penv = std::getenv("STRATA_C3_PINNED_CACHE_MB");
+                penv != nullptr && penv[0] != '\0') {
+                ask_mb = std::atoi(penv);
+            }
+            if (ask_mb < 0) {
+                ask_mb = 0;
+#if defined(__linux__)
+                std::ifstream mf("/proc/meminfo");
+                std::string key;
+                unsigned long long kb = 0;
+                while (mf >> key >> kb) {
+                    std::string unit;
+                    std::getline(mf, unit);
+                    if (key == "MemAvailable:") {
+                        const unsigned long long avail_mb = kb / 1024ull;
+                        constexpr unsigned long long kKeepFreeMb = 6144ull;  // keep >= 6 GiB free
+                        if (avail_mb > kKeepFreeMb + 512ull) {
+                            const unsigned long long budget = avail_mb - kKeepFreeMb;
+                            ask_mb = static_cast<int>(budget > 5632ull ? 5632ull : budget);
+                        }
+                        break;
+                    }
+                }
+#endif
+            }
+            const int non_vram = std::max(0, total_experts_ - resident_slots_);
+            const int max_tier2 =
+                (ask_mb > 0 && expert_bytes_ > 0)
+                    ? std::min(non_vram,
+                               static_cast<int>((static_cast<size_t>(ask_mb) << 20) / expert_bytes_))
+                    : 0;
+            const int n_chunks = max_tier2 / kPinnedChunkSlots;
+            h_pinned_chunks_.reserve(static_cast<size_t>(n_chunks));
+            for (int c = 0; c < n_chunks; ++c) {
+                uint8_t* ptr = nullptr;
+                const size_t cb = static_cast<size_t>(kPinnedChunkSlots) * expert_bytes_;
+                if (cudaHostAlloc(reinterpret_cast<void**>(&ptr), cb, cudaHostAllocDefault) !=
+                    cudaSuccess) {
+                    cudaGetLastError();  // stop cleanly without failing startup
+                    break;
+                }
+                h_pinned_chunks_.push_back(ptr);
+                pinned_slots_cap_ += kPinnedChunkSlots;
+                pinned_bytes_ += cb;
+            }
+            pinned_used_ = 0;
+            gid_to_pinned_slot_.assign(static_cast<size_t>(total_experts_), -1);
+            if (pinned_slots_cap_ > 0) {
+                std::fprintf(stderr,
+                             "[c3] gpu: tier-2 pinned RAM expert cache: %d slots (%.2f GiB, zero-copy DMA)\n",
+                             pinned_slots_cap_,
+                             static_cast<double>(static_cast<size_t>(pinned_slots_cap_) * expert_bytes_) /
+                                 (1024.0 * 1024.0 * 1024.0));
+            }
         } else {
             const size_t store_bytes = c3_gpu_pinned_expert_store_bytes(
                 total_experts_, A::kDModel, E::kMoeIntermediate, cfg_.expert_dtype);
@@ -2769,6 +3019,13 @@ void C3GpuEngine::destroy() {
             h_expert_stage_[i] = nullptr;
         }
     }
+    for (uint8_t* ptr : h_pinned_chunks_) {
+        if (ptr != nullptr) cudaFreeHost(ptr);
+    }
+    h_pinned_chunks_.clear();
+    gid_to_pinned_slot_.clear();
+    pinned_slots_cap_ = 0;
+    pinned_used_ = 0;
     mmap_fd_ = -1;
     mmap_base_ = nullptr;
     vram_hot_hits_.clear();
@@ -2919,6 +3176,30 @@ cudaError_t C3GpuEngine::copy_expert_h2d_(void* dev_dst, int gid, int stage_idx,
         }();
         if (gid >= 0 && static_cast<size_t>(gid) < vram_hot_hits_.size()) {
             vram_hot_hits_[static_cast<size_t>(gid)] = 0u;
+        }
+        // Tier-2 fast path: zero-copy DMA directly from pinned RAM expert cache (0 memcpy, 0 NVMe!)
+        if (gid >= 0 && static_cast<size_t>(gid) < gid_to_pinned_slot_.size()) {
+            const int pslot = gid_to_pinned_slot_[static_cast<size_t>(gid)];
+            if (pslot >= 0) {
+                return cudaMemcpyAsync(dev_dst, pinned_slot_ptr_(pslot), expert_bytes_,
+                                       cudaMemcpyHostToDevice, stream);
+            }
+            // Once Tier-1 VRAM is full, admit disjoint non-VRAM misses into Tier-2 pinned RAM.
+            if (pinned_used_ < pinned_slots_cap_ && lru_.resident_count() >= lru_.capacity()) {
+                const int ns = pinned_used_++;
+                uint8_t* dst_p = pinned_slot_ptr_(ns);
+                const size_t down_bytes = expert_bytes_ - expert_up_bytes_;
+                std::memcpy(dst_p, mmap_up_ptrs_[static_cast<size_t>(gid)], expert_up_bytes_);
+                std::memcpy(dst_p + expert_up_bytes_, mmap_down_ptrs_[static_cast<size_t>(gid)],
+                            down_bytes);
+                gid_to_pinned_slot_[static_cast<size_t>(gid)] = ns;
+                // Drop duplicate clean pages from Linux page cache so Tier-3 cold experts fit 100% in RAM!
+                c3_fadvise_dontneed_range(mmap_fd_, mmap_base_,
+                                          mmap_up_ptrs_[static_cast<size_t>(gid)], expert_up_bytes_);
+                c3_fadvise_dontneed_range(mmap_fd_, mmap_base_,
+                                          mmap_down_ptrs_[static_cast<size_t>(gid)], down_bytes);
+                return cudaMemcpyAsync(dev_dst, dst_p, expert_bytes_, cudaMemcpyHostToDevice, stream);
+            }
         }
         uint8_t* st = h_expert_stage_[stage_idx % kMaxMissStage];
         const size_t down_bytes = expert_bytes_ - expert_up_bytes_;

@@ -133,6 +133,9 @@ struct C3GpuConfig {
     // Q8_0 lm_head, native IQ4_NL trunk projections).
     bool low_ram_experts = false;
     bool compact_trunk = false;
+    // Tier-2 zero-copy pinned RAM expert cache (MiB): -1 = auto (leaves 6 GiB RAM free),
+    // 0 = disabled (mmap page cache only), >0 = explicit cap in MiB.
+    int ram_experts_mb = -1;
 
     // The real Cascade-3-30B-A3B shape: one slot, full context, DEFAULT_PATTERN parsed.
     static C3GpuConfig cascade3_default();
@@ -1349,9 +1352,18 @@ private:
     // The expert cache: the VRAM pool and the backing store (pinned full store OR low-RAM
     // mmap pointers + 2x expert_bytes_ pinned staging buffers), plus the pinned readback stage.
     static constexpr int kMaxMissStage = 6;
+    static constexpr int kPinnedChunkSlots = 16;  // 16 x 4 MiB = 64 MiB chunks for safe cudaHostAlloc
     uint8_t* d_expert_pool_ = nullptr;   // [resident_slots_ * expert_bytes_]
     uint8_t* h_expert_store_ = nullptr;  // pinned [total_experts_ * expert_bytes_] (null in low_ram_experts)
     uint8_t* h_expert_stage_[kMaxMissStage] = {};      // pinned [6][expert_bytes_] for low_ram_experts
+    std::vector<uint8_t*> h_pinned_chunks_;            // Tier-2 pinned RAM expert pool (64 MiB chunks)
+    std::vector<int> gid_to_pinned_slot_;              // [total_experts_] -> Tier-2 slot or -1
+    int pinned_slots_cap_ = 0;                         // total Tier-2 pinned expert slots allocated
+    int pinned_used_ = 0;                              // Tier-2 slots populated so far (disjoint from VRAM)
+    uint8_t* pinned_slot_ptr_(int pslot) const {
+        return h_pinned_chunks_[static_cast<size_t>(pslot / kPinnedChunkSlots)] +
+               static_cast<size_t>(pslot % kPinnedChunkSlots) * expert_bytes_;
+    }
     std::vector<const uint8_t*> mmap_up_ptrs_;         // [total_experts_] direct mmap up ptrs
     std::vector<const uint8_t*> mmap_down_ptrs_;       // [total_experts_] direct mmap down ptrs
     int mmap_fd_ = -1;
