@@ -1211,7 +1211,8 @@ private:
                             const float* d_x_f32, float* d_out, int rows, int cols,
                             cudaStream_t stream);
     cudaError_t trunk_gemm_(const void* weight, bool is_iq4_nl, const __nv_bfloat16* d_x_bf16,
-                            float* d_out, int rows, int cols, int n_tokens, cudaStream_t stream);
+                            const float* d_x_f32, float* d_out, int rows, int cols, int n_tokens,
+                            cudaStream_t stream);
     cudaError_t lm_head_gemv_(cudaStream_t stream);
     cudaError_t load_host_embed_decode_(int token, cudaStream_t stream);
     cudaError_t load_host_embed_chunk_(const int* tokens, int C, cudaStream_t stream);

@@ -2176,9 +2176,19 @@ cudaError_t C3GpuEngine::init(const C3GpuConfig& cfg, int resident_expert_slots,
     // Dormant engines keep today's decode path byte for byte (no threads, no staging, no
     // counters); an active one starts its workers at the end of init (the pinned staging
     // allocates beside the other pinned stages below).
-    const C3CpuExpertsEnv cpu_env = c3_parse_cpu_experts_env(std::getenv("STRATA_CPU_EXPERTS"));
-    cpu_miss_active_ = c3_cpu_miss_active(cpu_env, resident_slots_, total_experts_,
-                                          cfg_.expert_dtype, lru_.capacity());
+    const char* raw_cpu_env = std::getenv("STRATA_CPU_EXPERTS");
+    const C3CpuExpertsEnv cpu_env = c3_parse_cpu_experts_env(raw_cpu_env);
+    if (raw_cpu_env == nullptr &&
+        (cfg_.expert_dtype == C3GpuExpertDtype::GGML_Q2_0 ||
+         cfg_.expert_dtype == C3GpuExpertDtype::GGML_Q2_0_M ||
+         cfg_.expert_dtype == C3GpuExpertDtype::GGML_IQ4_NL)) {
+        // Measured on RTX 4060 + Q2_0_M: GPU-only LRU + PCIe H2D is 2.2x-3x faster than
+        // CPU-miss offload. Users can still opt in with STRATA_CPU_EXPERTS=1.
+        cpu_miss_active_ = false;
+    } else {
+        cpu_miss_active_ = c3_cpu_miss_active(cpu_env, resident_slots_, total_experts_,
+                                              cfg_.expert_dtype, lru_.capacity());
+    }
     cpu_miss_threads_ = 0;
     miss_count_.clear();
 
@@ -2846,12 +2856,16 @@ static void c3_madvise_dontneed_range(const uint8_t* ptr, size_t len) {
 cudaError_t C3GpuEngine::copy_expert_h2d_(void* dev_dst, int gid, int stage_idx,
                                           cudaStream_t stream, bool advise_cold) {
     if (!mmap_up_ptrs_.empty()) {
+        static const bool do_dontneed = [] {
+            const char* v = std::getenv("STRATA_C3_ADVISE_DONTNEED");
+            return v != nullptr && v[0] == '1';
+        }();
         uint8_t* st = h_expert_stage_[stage_idx & 1];
         const size_t down_bytes = expert_bytes_ - expert_up_bytes_;
         std::memcpy(st, mmap_up_ptrs_[(size_t)gid], expert_up_bytes_);
         std::memcpy(st + expert_up_bytes_, mmap_down_ptrs_[(size_t)gid], down_bytes);
         C3_GPU_CUDA_CHECK(cudaMemcpyAsync(dev_dst, st, expert_bytes_, cudaMemcpyHostToDevice, stream));
-        if (advise_cold) {
+        if (advise_cold && do_dontneed) {
             c3_madvise_dontneed_range(mmap_up_ptrs_[(size_t)gid], expert_up_bytes_);
             c3_madvise_dontneed_range(mmap_down_ptrs_[(size_t)gid], down_bytes);
         }
@@ -2873,9 +2887,14 @@ cudaError_t C3GpuEngine::trunk_gemv_(const void* weight, bool is_iq4_nl,
 }
 
 cudaError_t C3GpuEngine::trunk_gemm_(const void* weight, bool is_iq4_nl,
-                                     const __nv_bfloat16* d_x_bf16, float* d_out, int rows,
-                                     int cols, int n_tokens, cudaStream_t stream) {
+                                     const __nv_bfloat16* d_x_bf16, const float* d_x_f32,
+                                     float* d_out, int rows, int cols, int n_tokens,
+                                     cudaStream_t stream) {
     if (is_iq4_nl) {
+        if (d_x_f32 != nullptr && n_tokens <= spec::kC3Df2MaxBlock) {
+            return spec::c3_df2_launch_iq4_nl_gemm(static_cast<const uint8_t*>(weight), d_x_f32,
+                                                   d_out, rows, cols, n_tokens, stream);
+        }
         C3_GPU_CUDA_CHECK(quant::c3_ggml_iq4_nl_cuda_dequant_bf16(
             static_cast<const uint8_t*>(weight), d_trunk_dequant_scratch_, cols, rows, stream));
         return c3_gpu_cublas_rc(
@@ -4460,8 +4479,8 @@ cudaError_t C3GpuEngine::prefill_chunk(int slot, const int* tokens, int n_tokens
             C3_GPU_CUDA_CHECK(c3_gpu_launch_f32_to_bf16(d_x_norm_chunk_, d_x_bf16_chunk_,
                                                         C * d_model, stream));
             C3_GPU_CUDA_CHECK(trunk_gemm_(mb.in_proj, (mb.quant_flags & kC3TrunkMambaInProjIQ4NL) != 0,
-                                          d_x_bf16_chunk_, d_ip_chunk_, D::kInProjRows, d_model, C,
-                                          stream));
+                                          d_x_bf16_chunk_, d_x_norm_chunk_, d_ip_chunk_,
+                                          D::kInProjRows, d_model, C, stream));
             if (spec_verifying_ && d_spec_ip_ != nullptr && C <= spec::kC3Df2MaxBlock) {
                 const size_t layer_stride =
                     (size_t)spec::kC3Df2MaxBlock * (size_t)D::kInProjRows;
@@ -4488,8 +4507,8 @@ cudaError_t C3GpuEngine::prefill_chunk(int slot, const int* tokens, int n_tokens
             C3_GPU_CUDA_CHECK(c3_gpu_launch_f32_to_bf16(d_y_chunk_, d_vec_bf16_chunk_,
                                                         C * D::kDInner, stream));
             C3_GPU_CUDA_CHECK(trunk_gemm_(mb.out_proj, (mb.quant_flags & kC3TrunkMambaOutProjIQ4NL) != 0,
-                                          d_vec_bf16_chunk_, d_m_out_chunk_, d_model, D::kDInner, C,
-                                          stream));
+                                          d_vec_bf16_chunk_, d_y_chunk_, d_m_out_chunk_, d_model,
+                                          D::kDInner, C, stream));
             break;
         }
         case BlockKind::ATTENTION: {
@@ -4497,14 +4516,14 @@ cudaError_t C3GpuEngine::prefill_chunk(int slot, const int* tokens, int n_tokens
             C3_GPU_CUDA_CHECK(c3_gpu_launch_f32_to_bf16(d_x_norm_chunk_, d_x_bf16_chunk_,
                                                         C * d_model, stream));
             C3_GPU_CUDA_CHECK(trunk_gemm_(ab.wq, (ab.quant_flags & kC3TrunkAttnWqIQ4NL) != 0,
-                                          d_x_bf16_chunk_, d_attn_q_chunk_, A::kQDim, d_model, C,
-                                          stream));
+                                          d_x_bf16_chunk_, d_x_norm_chunk_, d_attn_q_chunk_,
+                                          A::kQDim, d_model, C, stream));
             C3_GPU_CUDA_CHECK(trunk_gemm_(ab.wk, (ab.quant_flags & kC3TrunkAttnWkIQ4NL) != 0,
-                                          d_x_bf16_chunk_, d_attn_k_chunk_, A::kKVDim, d_model, C,
-                                          stream));
+                                          d_x_bf16_chunk_, d_x_norm_chunk_, d_attn_k_chunk_,
+                                          A::kKVDim, d_model, C, stream));
             C3_GPU_CUDA_CHECK(trunk_gemm_(ab.wv, (ab.quant_flags & kC3TrunkAttnWvIQ4NL) != 0,
-                                          d_x_bf16_chunk_, d_attn_v_chunk_, A::kKVDim, d_model, C,
-                                          stream));
+                                          d_x_bf16_chunk_, d_x_norm_chunk_, d_attn_v_chunk_,
+                                          A::kKVDim, d_model, C, stream));
             if (cfg_.kv_dtype != C3KvDtype::BF16)
                 C3_GPU_CUDA_CHECK(c3_gpu_launch_kv_append_chunk_q(
                     d_kvq_data_, d_kvq_scale_, slot, a_i - 1, pos, kv_tier_, d_attn_k_chunk_,
@@ -4525,8 +4544,8 @@ cudaError_t C3GpuEngine::prefill_chunk(int slot, const int* tokens, int n_tokens
             C3_GPU_CUDA_CHECK(c3_gpu_launch_f32_to_bf16(d_attn_heads_chunk_, d_vec_bf16_chunk_,
                                                         C * A::kQDim, stream));
             C3_GPU_CUDA_CHECK(trunk_gemm_(ab.wo, (ab.quant_flags & kC3TrunkAttnWoIQ4NL) != 0,
-                                          d_vec_bf16_chunk_, d_m_out_chunk_, d_model, A::kQDim, C,
-                                          stream));
+                                          d_vec_bf16_chunk_, d_attn_heads_chunk_, d_m_out_chunk_,
+                                          d_model, A::kQDim, C, stream));
             break;
         }
         case BlockKind::MOE: {
@@ -4657,7 +4676,8 @@ cudaError_t C3GpuEngine::prefill_chunk(int slot, const int* tokens, int n_tokens
             }
             for (int g = 0; g < n_groups; ++g) {
                 const int gid = group_gid[(size_t)g];
-                if (lru_.slot_of(gid) >= 0 || admit[(size_t)g]) {
+                if (lru_.slot_of(gid) >= 0 || admit[(size_t)g] ||
+                    (spec_verifying_ && lru_.capacity() > 0 && group_count[(size_t)g] >= 2)) {
                     res_groups.push_back(g);
                 } else {
                     cold_groups.push_back(g);
@@ -4896,14 +4916,14 @@ cudaError_t C3GpuEngine::prefill_chunk(int slot, const int* tokens, int n_tokens
                 }
             }
             C3_GPU_CUDA_CHECK(trunk_gemm_(eb.shared_up, (eb.quant_flags & kC3TrunkMoeShUpIQ4NL) != 0,
-                                          d_x_bf16_chunk_, d_moe_h_chunk_, E::kSharedIntermediate,
-                                          d_model, C, stream));
+                                          d_x_bf16_chunk_, d_x_norm_chunk_, d_moe_h_chunk_,
+                                          E::kSharedIntermediate, d_model, C, stream));
             C3_GPU_CUDA_CHECK(c3_moe_cuda_squ_relu(d_moe_h_chunk_, C * E::kSharedIntermediate, stream));
             C3_GPU_CUDA_CHECK(c3_gpu_launch_f32_to_bf16(d_moe_h_chunk_, d_moe_h_bf16_chunk_,
                                                         C * E::kSharedIntermediate, stream));
             C3_GPU_CUDA_CHECK(trunk_gemm_(eb.shared_down, (eb.quant_flags & kC3TrunkMoeShDownIQ4NL) != 0,
-                                          d_moe_h_bf16_chunk_, d_moe_shared_chunk_, d_model,
-                                          E::kSharedIntermediate, C, stream));
+                                          d_moe_h_bf16_chunk_, d_moe_h_chunk_, d_moe_shared_chunk_,
+                                          d_model, E::kSharedIntermediate, C, stream));
             if (!light_groups.empty()) {
                 C3_GPU_CUDA_CHECK(cudaEventSynchronize(ev_cpu_xn_));
                 jobs_scratch.clear();
@@ -5147,17 +5167,23 @@ bool C3GpuEngine::spec_load_dflash2(const std::string& gguf_path, int causal_ove
         return false;
     }
 
+    // llama.cpp b13724 / leventct Cascade-3 DFlash2 taps LAYER INPUTS (hidden_states[l] =
+    // residual output of block l - 1). Allow STRATA_C3_SPEC_TAP_STYLE=output override.
+    const char* tap_env = std::getenv("STRATA_C3_SPEC_TAP_STYLE");
+    const bool tap_output = (tap_env != nullptr && std::string(tap_env) == "output");
     spec_tap_slot_.assign((size_t)n_blocks_, -1);
     spec_n_taps_ = static_cast<int>(dcfg.target_layers.size());
     for (int i = 0; i < spec_n_taps_; ++i) {
-        const int l = dcfg.target_layers[(size_t)i];
-        if (l < 0 || l >= n_blocks_) {
-            err = "dflash2: target layer " + std::to_string(l) + " out of range [0," +
+        const int req_l = dcfg.target_layers[(size_t)i];
+        const int capture_bi = tap_output ? req_l : (req_l - 1);
+        if (capture_bi < 0 || capture_bi >= n_blocks_) {
+            err = "dflash2: target layer " + std::to_string(req_l) + " (tap bi=" +
+                  std::to_string(capture_bi) + ") out of range [0," +
                   std::to_string(n_blocks_) + ")";
             delete df;
             return false;
         }
-        spec_tap_slot_[(size_t)l] = static_cast<int8_t>(i);
+        spec_tap_slot_[(size_t)capture_bi] = static_cast<int8_t>(i);
     }
 
     // Allocate device-side Mamba-2 rollback buffers (~55 MiB) + tap staging buffer.

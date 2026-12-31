@@ -129,6 +129,13 @@ jobs:
         run: ccache -s | head -10
       - uses: actions/upload-artifact@v4
         with:
+          name: strata-cascade3-bin-sm89
+          path: |
+            dist/strata-cascade3-sm89/strata-cascade3
+            dist/strata-cascade3-sm89/c3_quantize
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
           name: strata-cascade3-linux-sm89
           path: dist/strata-cascade3-sm89
           retention-days: 14
