@@ -2592,10 +2592,10 @@ cudaError_t C3GpuEngine::init(const C3GpuConfig& cfg, int resident_expert_slots,
                     std::getline(mf, unit);
                     if (key == "MemAvailable:") {
                         const unsigned long long avail_mb = kb / 1024ull;
-                        constexpr unsigned long long kKeepFreeMb = 6144ull;  // keep >= 6 GiB free
+                        constexpr unsigned long long kKeepFreeMb = 4608ull;  // keep >= 4.5 GiB free
                         if (avail_mb > kKeepFreeMb + 512ull) {
                             const unsigned long long budget = avail_mb - kKeepFreeMb;
-                            ask_mb = static_cast<int>(budget > 5632ull ? 5632ull : budget);
+                            ask_mb = static_cast<int>(budget > 6656ull ? 6656ull : budget);
                         }
                         break;
                     }
@@ -3128,6 +3128,10 @@ static void c3_fadvise_dontneed_range(int fd, const uint8_t* base, const uint8_t
 }
 
 void C3GpuEngine::advise_expert_resident_(int gid) {
+    // When Tier-2 permanent pinned RAM cache is active, Tier-2 already drops its own
+    // never-evicted pages from Linux page cache; never drop Tier-1 VRAM experts from
+    // page cache so VRAM LRU evictions never double-evict back to NVMe SSD!
+    if (pinned_slots_cap_ > 0) return;
     if (mmap_fd_ < 0 || mmap_base_ == nullptr || gid < 0 ||
         static_cast<size_t>(gid) >= vram_hot_hits_.size())
         return;
