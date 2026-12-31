@@ -650,7 +650,7 @@ inline constexpr int kC3GpuPrefillMaxTokens = plan::kC3PrefillChunkHighMax;
 // the build.
 static_assert(plan::c3_serve_scratch_bytes(plan::kC3PrefillChunkDefault) == (uint64_t)240 << 20,
               "the default chunk's scratch estimate must stay the historical 240 MiB");
-static_assert(plan::c3_serve_scratch_bytes(kC3GpuPrefillMaxTokens) ==
+static_assert(plan::c3_serve_scratch_bytes(plan::kC3PrefillChunkMax) ==
                   ((uint64_t)240 << 20) +
                   (uint64_t)512 * plan::kC3PrefillChunkScratchPerToken,
               "the 1024 ask's scratch estimate must be the default plus the extra half-chunk");
