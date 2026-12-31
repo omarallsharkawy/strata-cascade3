@@ -428,13 +428,15 @@ Args parse_args(int argc, char** argv) {
         env != nullptr && *env != '\0') {
         if (std::string(env) == "auto") {
             a.prefill_chunk = 0;
+        } else if (std::string(env) == "elastic") {
+            a.prefill_chunk = -1;
         } else {
             errno = 0;
             char* end = nullptr;
             const long long v = std::strtoll(env, &end, 10);
             if (end == nullptr || *end != '\0' || errno == ERANGE ||
                 (v != 512 && v != 1024 && v != 2048 && v != 4096))
-                die("STRATA_C3_PREFILL_CHUNK takes 512, 1024, 2048, 4096 or auto, not '" +
+                die("STRATA_C3_PREFILL_CHUNK takes 512, 1024, 2048, 4096, auto or elastic, not '" +
                     std::string(env) + "'");
             a.prefill_chunk = static_cast<int>(v);
         }
@@ -497,13 +499,15 @@ Args parse_args(int argc, char** argv) {
             const std::string sv = value(name);
             if (sv == "auto") {
                 a.prefill_chunk = 0;
+            } else if (sv == "elastic") {
+                a.prefill_chunk = -1;
             } else {
                 errno = 0;
                 char* end = nullptr;
                 const long long v = std::strtoll(sv.c_str(), &end, 10);
                 if (end == nullptr || *end != '\0' || errno == ERANGE ||
                     (v != 512 && v != 1024 && v != 2048 && v != 4096))
-                    die("--prefill-chunk takes 512, 1024, 2048, 4096 or auto, not '" + sv + "'");
+                    die("--prefill-chunk takes 512, 1024, 2048, 4096, auto or elastic, not '" + sv + "'");
                 a.prefill_chunk = static_cast<int>(v);
             }
         } else if (name == "--plan-only") {
@@ -3122,6 +3126,9 @@ public:
             spec_rounds_ = 0;
             spec_drafted_ = 0;
             spec_accepted_ = 0;
+            spec_ema_emitted_ = 3.2;
+            spec_cooldown_ = 0;
+            spec_adaptive_pauses_ = 0;
             rng_ = gpu::c3_gpu_splitmix_seed(req.seed);  // the draw stream this request replays
             C3PrefixRing& ring = slot_rings_[static_cast<size_t>(cur_slot_)];
             size_t reuse = 0;
@@ -3286,6 +3293,32 @@ public:
             const size_t rem = n_prompt > start ? (n_prompt - start) : 0;  // the chunked road always covers the prompt
             bool sampled_in_tail = false;
             if (rem > 1 && prefill_chunk_cap_ > 1) {
+                bool did_elastic_burst = false;
+                if (elastic_chunk_ && rem >= 1536) {
+                    const int burst = (rem >= 3072) ? 4096 : 2048;
+                    const int got = gpu::bridge::c3_gpu_bridge_set_prefill_chunk(
+                        eng_, burst, reserve_bytes_, stream_);
+                    if (got > 0) {
+                        prefill_chunk_serve_ = got;
+                        prefill_chunk_cap_ = got;
+                        did_elastic_burst = (got != c3plan::kC3PrefillChunkDefault);
+                    }
+                }
+                struct ElasticChunkGuard {
+                    GpuEngine* self;
+                    bool active;
+                    ~ElasticChunkGuard() {
+                        if (active) {
+                            const int got = gpu::bridge::c3_gpu_bridge_set_prefill_chunk(
+                                self->eng_, c3plan::kC3PrefillChunkDefault,
+                                self->reserve_bytes_, self->stream_);
+                            if (got > 0) {
+                                self->prefill_chunk_serve_ = got;
+                                self->prefill_chunk_cap_ = got;
+                            }
+                        }
+                    }
+                } elastic_guard{this, did_elastic_burst};
                 const int chunk = prefill_chunk_serve_;  // the served ask, capped by the engine (init_engine)
                 // The one interior checkpoint this prefill saves: align the grid to at least
                 // chunk so --prefill-chunk 2048/4096 is never chopped back down to 1024!
@@ -3373,7 +3406,12 @@ public:
             }
             return true;
         }
-        if (spec_active_ && spec_max_draft_ >= 1) {
+        bool run_spec_now = (spec_active_ && spec_max_draft_ >= 1);
+        if (run_spec_now && spec_adaptive_ && spec_cooldown_ > 0) {
+            --spec_cooldown_;
+            run_spec_now = false;
+        }
+        if (run_spec_now) {
             const int start_pos = gpu::bridge::c3_gpu_bridge_kv_pos(eng_, cur_slot_);
             const int room = kv_cap_ - start_pos;
             if (room >= 2) {
@@ -3452,6 +3490,15 @@ public:
                 ++spec_rounds_;
                 spec_drafted_ += static_cast<uint64_t>(K);
                 spec_accepted_ += static_cast<uint64_t>(vres.n_accepted);
+                if (spec_adaptive_) {
+                    const double emitted_now = static_cast<double>(vres.n_accepted + 1);
+                    spec_ema_emitted_ = 0.70 * spec_ema_emitted_ + 0.30 * emitted_now;
+                    if (spec_rounds_ >= 3 && spec_ema_emitted_ < 2.25) {
+                        spec_cooldown_ = 12;
+                        spec_ema_emitted_ = 2.65;
+                        ++spec_adaptive_pauses_;
+                    }
+                }
                 next_id = vres.emitted[0];
                 if (vres.emitted.size() > 1) {
                     spec_queue_.assign(vres.emitted.begin() + 1, vres.emitted.end());
@@ -4848,6 +4895,7 @@ private:
         const uint64_t reserve_bytes = vram_reserve_mib >= 0
                                            ? static_cast<uint64_t>(vram_reserve_mib) << 20
                                            : kGpuVramReserveBytes;
+        reserve_bytes_ = reserve_bytes;
         const int total = cfg_.num_moe * cfg_.n_experts;
         const uint64_t compact_scratch =
             compact_trunk_ ? static_cast<uint64_t>(cfg_.mamba_in_proj_rows()) *
@@ -4855,7 +4903,8 @@ private:
                            : 0u;
         const auto spec_reserve_for = [&](int chunk) -> uint64_t {
             if (draft_path_.empty()) return 0u;
-            const uint64_t taps_b = static_cast<uint64_t>(chunk > 8 ? chunk : 8) * 5u *
+            const int tap_c = std::min(chunk > 8 ? chunk : 8, 512);
+            const uint64_t taps_b = static_cast<uint64_t>(tap_c) * 5u *
                                     static_cast<uint64_t>(cfg_.hidden_size) * 4u;
             return (340ull << 20) + taps_b;
         };
@@ -4873,7 +4922,18 @@ private:
         };
         const int pool_def = slots_for_chunk(c3plan::kC3PrefillChunkDefault);
         int count = 0;
-        if (prefill_chunk_ask_ == 0) {
+        elastic_chunk_ = (prefill_chunk_ask_ == -1);
+        if (elastic_chunk_) {
+            // --prefill-chunk elastic: stay at 512 during startup & decode for maximum VRAM
+            // expert slots, and auto-burst to 4096/2048 during big prefills (>=1536 tokens).
+            prefill_chunk_serve_ = c3plan::kC3PrefillChunkDefault;
+            count = pool_def;
+            char buf[192];
+            std::snprintf(buf, sizeof buf,
+                          "gpu: --prefill-chunk elastic active (decode=512/%d slots, burst=2048/4096)",
+                          count);
+            log_line(buf);
+        } else if (prefill_chunk_ask_ == 0) {
             // --prefill-chunk auto: pick the largest chunk (4096 -> 2048 -> 1024 -> 512) that
             // keeps >= 85% of the 512 expert pool for peak prefill throughput without starving decode.
             const int cands[] = {4096, 2048, 1024, 512};
@@ -5557,6 +5617,8 @@ private:
     bool trained_ctx_exceeded_ = false;
     C3KvDtype kv_dtype_ = C3KvDtype::BF16;
     bool elastic_kv_ = false;
+    bool elastic_chunk_ = false;
+    uint64_t reserve_bytes_ = kGpuVramReserveBytes;
     int prefill_chunk_cap_ = 0;    // the engine's chunk cap, queried once init_engine returns
     int prefill_chunk_ask_ = c3plan::kC3PrefillChunkDefault;    // the parsed --prefill-chunk
     int prefill_chunk_serve_ = c3plan::kC3PrefillChunkDefault;  // the served chunk (after the fallback and the cap)
@@ -5658,6 +5720,13 @@ private:
     uint64_t spec_rounds_ = 0;
     uint64_t spec_drafted_ = 0;
     uint64_t spec_accepted_ = 0;
+    bool spec_adaptive_ = []() {
+        const char* v = std::getenv("STRATA_C3_SPEC_ADAPTIVE");
+        return !(v != nullptr && (std::string(v) == "0" || std::string(v) == "off"));
+    }();
+    double spec_ema_emitted_ = 3.2;
+    int spec_cooldown_ = 0;
+    uint64_t spec_adaptive_pauses_ = 0;
 };
 
 // The cuda serve path: the card check, the engine load, the warmup decode, then the same

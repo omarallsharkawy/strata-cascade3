@@ -2453,50 +2453,7 @@ cudaError_t C3GpuEngine::init(const C3GpuConfig& cfg, int resident_expert_slots,
                                          (size_t)resident_slots_ * expert_bytes_));
         // The chunked prefill's scratch, sized for max_chunk_ tokens (the per-token
         // accounting is plan::kC3PrefillChunkScratchPerToken's comment).
-        const size_t mc = (size_t)max_chunk_;
-        C3_GPU_CUDA_CHECK(alloc_dev_((void**)&d_tok_chunk_, mc * sizeof(int)));
-        C3_GPU_CUDA_CHECK(alloc_dev_((void**)&d_x_chunk_, mc * d_model * sizeof(float)));
-        C3_GPU_CUDA_CHECK(alloc_dev_((void**)&d_x_norm_chunk_, mc * d_model * sizeof(float)));
-        C3_GPU_CUDA_CHECK(alloc_dev_((void**)&d_x_bf16_chunk_, mc * d_model * 2u));
-        C3_GPU_CUDA_CHECK(alloc_dev_((void**)&d_ip_chunk_,
-                                     mc * (size_t)D::kInProjRows * sizeof(float)));
-        C3_GPU_CUDA_CHECK(alloc_dev_((void**)&d_conv_out_chunk_,
-                                     mc * (size_t)D::kXBC * sizeof(float)));
-        C3_GPU_CUDA_CHECK(alloc_dev_((void**)&d_dt_chunk_, mc * (size_t)D::kDt * sizeof(float)));
-        C3_GPU_CUDA_CHECK(alloc_dev_((void**)&d_decay_chunk_, mc * (size_t)D::kDt * sizeof(float)));
-        C3_GPU_CUDA_CHECK(alloc_dev_((void**)&d_y_chunk_, mc * (size_t)D::kDInner * sizeof(float)));
-        C3_GPU_CUDA_CHECK(alloc_dev_((void**)&d_vec_bf16_chunk_, mc * (size_t)A::kQDim * 2u));
-        C3_GPU_CUDA_CHECK(alloc_dev_((void**)&d_m_out_chunk_, mc * d_model * sizeof(float)));
-        C3_GPU_CUDA_CHECK(alloc_dev_((void**)&d_attn_q_chunk_,
-                                     mc * (size_t)A::kQDim * sizeof(float)));
-        C3_GPU_CUDA_CHECK(alloc_dev_((void**)&d_attn_k_chunk_,
-                                     mc * (size_t)A::kKVDim * sizeof(float)));
-        C3_GPU_CUDA_CHECK(alloc_dev_((void**)&d_attn_v_chunk_,
-                                     mc * (size_t)A::kKVDim * sizeof(float)));
-        C3_GPU_CUDA_CHECK(alloc_dev_((void**)&d_attn_heads_chunk_,
-                                     mc * (size_t)A::kQDim * sizeof(float)));
-        C3_GPU_CUDA_CHECK(alloc_dev_((void**)&d_gate_logits_chunk_,
-                                     mc * (size_t)E::kNExperts * sizeof(float)));
-        C3_GPU_CUDA_CHECK(alloc_dev_((void**)&d_gate_scores_chunk_,
-                                     mc * (size_t)E::kNExperts * sizeof(float)));
-        C3_GPU_CUDA_CHECK(alloc_dev_((void**)&d_expert_ids_chunk_,
-                                     mc * (size_t)E::kTopK * sizeof(int)));
-        C3_GPU_CUDA_CHECK(alloc_dev_((void**)&d_expert_weights_chunk_,
-                                     mc * (size_t)E::kTopK * sizeof(float)));
-        C3_GPU_CUDA_CHECK(alloc_dev_((void**)&d_moe_obuf_chunk_,
-                                     mc * (size_t)E::kTopK * d_model * sizeof(float)));
-        C3_GPU_CUDA_CHECK(alloc_dev_((void**)&d_moe_h_chunk_,
-                                     mc * (size_t)E::kTopK * (size_t)E::kMoeIntermediate *
-                                         sizeof(float)));
-        C3_GPU_CUDA_CHECK(alloc_dev_((void**)&d_moe_h_bf16_chunk_,
-                                     mc * (size_t)E::kTopK * (size_t)E::kMoeIntermediate * 2u));
-        C3_GPU_CUDA_CHECK(alloc_dev_((void**)&d_moe_xg_chunk_,
-                                     mc * (size_t)E::kTopK * d_model * 2u));
-        C3_GPU_CUDA_CHECK(alloc_dev_((void**)&d_moe_perm_chunk_,
-                                     mc * (size_t)E::kTopK * sizeof(int)));
-        C3_GPU_CUDA_CHECK(alloc_dev_((void**)&d_moe_perm_inv_chunk_,
-                                     mc * (size_t)E::kTopK * sizeof(int)));
-        C3_GPU_CUDA_CHECK(alloc_dev_((void**)&d_moe_shared_chunk_, mc * d_model * sizeof(float)));
+        C3_GPU_CUDA_CHECK(alloc_chunk_scratch_(max_chunk_));
         if (total_experts_ > 0) {
             C3_GPU_CUDA_CHECK(alloc_dev_((void**)&d_prefill_scratch_[0], expert_bytes_));
             C3_GPU_CUDA_CHECK(alloc_dev_((void**)&d_prefill_scratch_[1], expert_bytes_));
@@ -3651,6 +3608,193 @@ cudaError_t C3GpuEngine::ensure_kv_capacity_(int slot, int need, cudaStream_t st
                  (int)pool_slots,
                  pool_freed_early ? "; the pool was released early to fit the step" : "");
     return cudaSuccess;
+}
+
+cudaError_t C3GpuEngine::alloc_chunk_scratch_(int chunk) {
+    using D = C3Mamba2Dims;
+    using A = C3AttnDims;
+    using E = C3MoeDims;
+    const size_t mc = (size_t)chunk;
+    const size_t d_model = (size_t)A::kDModel;
+    auto ok = [&](cudaError_t rc) -> bool {
+        if (rc == cudaSuccess) return true;
+        free_chunk_scratch_();
+        return false;
+    };
+    if (!ok(alloc_dev_clean_((void**)&d_tok_chunk_, mc * sizeof(int)))) return cudaErrorMemoryAllocation;
+    if (!ok(alloc_dev_clean_((void**)&d_x_chunk_, mc * d_model * sizeof(float)))) return cudaErrorMemoryAllocation;
+    if (!ok(alloc_dev_clean_((void**)&d_x_norm_chunk_, mc * d_model * sizeof(float)))) return cudaErrorMemoryAllocation;
+    if (!ok(alloc_dev_clean_((void**)&d_x_bf16_chunk_, mc * d_model * 2u))) return cudaErrorMemoryAllocation;
+    if (!ok(alloc_dev_clean_((void**)&d_ip_chunk_, mc * (size_t)D::kInProjRows * sizeof(float)))) return cudaErrorMemoryAllocation;
+    if (!ok(alloc_dev_clean_((void**)&d_conv_out_chunk_, mc * (size_t)D::kXBC * sizeof(float)))) return cudaErrorMemoryAllocation;
+    if (!ok(alloc_dev_clean_((void**)&d_dt_chunk_, mc * (size_t)D::kDt * sizeof(float)))) return cudaErrorMemoryAllocation;
+    if (!ok(alloc_dev_clean_((void**)&d_decay_chunk_, mc * (size_t)D::kDt * sizeof(float)))) return cudaErrorMemoryAllocation;
+    if (!ok(alloc_dev_clean_((void**)&d_y_chunk_, mc * (size_t)D::kDInner * sizeof(float)))) return cudaErrorMemoryAllocation;
+    if (!ok(alloc_dev_clean_((void**)&d_vec_bf16_chunk_, mc * (size_t)A::kQDim * 2u))) return cudaErrorMemoryAllocation;
+    if (!ok(alloc_dev_clean_((void**)&d_m_out_chunk_, mc * d_model * sizeof(float)))) return cudaErrorMemoryAllocation;
+    if (!ok(alloc_dev_clean_((void**)&d_attn_q_chunk_, mc * (size_t)A::kQDim * sizeof(float)))) return cudaErrorMemoryAllocation;
+    if (!ok(alloc_dev_clean_((void**)&d_attn_k_chunk_, mc * (size_t)A::kKVDim * sizeof(float)))) return cudaErrorMemoryAllocation;
+    if (!ok(alloc_dev_clean_((void**)&d_attn_v_chunk_, mc * (size_t)A::kKVDim * sizeof(float)))) return cudaErrorMemoryAllocation;
+    if (!ok(alloc_dev_clean_((void**)&d_attn_heads_chunk_, mc * (size_t)A::kQDim * sizeof(float)))) return cudaErrorMemoryAllocation;
+    if (!ok(alloc_dev_clean_((void**)&d_gate_logits_chunk_, mc * (size_t)E::kNExperts * sizeof(float)))) return cudaErrorMemoryAllocation;
+    if (!ok(alloc_dev_clean_((void**)&d_gate_scores_chunk_, mc * (size_t)E::kNExperts * sizeof(float)))) return cudaErrorMemoryAllocation;
+    if (!ok(alloc_dev_clean_((void**)&d_expert_ids_chunk_, mc * (size_t)E::kTopK * sizeof(int)))) return cudaErrorMemoryAllocation;
+    if (!ok(alloc_dev_clean_((void**)&d_expert_weights_chunk_, mc * (size_t)E::kTopK * sizeof(float)))) return cudaErrorMemoryAllocation;
+    if (!ok(alloc_dev_clean_((void**)&d_moe_obuf_chunk_, mc * (size_t)E::kTopK * d_model * sizeof(float)))) return cudaErrorMemoryAllocation;
+    if (!ok(alloc_dev_clean_((void**)&d_moe_h_chunk_, mc * (size_t)E::kTopK * (size_t)E::kMoeIntermediate * sizeof(float)))) return cudaErrorMemoryAllocation;
+    if (!ok(alloc_dev_clean_((void**)&d_moe_h_bf16_chunk_, mc * (size_t)E::kTopK * (size_t)E::kMoeIntermediate * 2u))) return cudaErrorMemoryAllocation;
+    if (!ok(alloc_dev_clean_((void**)&d_moe_xg_chunk_, mc * (size_t)E::kTopK * d_model * 2u))) return cudaErrorMemoryAllocation;
+    if (!ok(alloc_dev_clean_((void**)&d_moe_perm_chunk_, mc * (size_t)E::kTopK * sizeof(int)))) return cudaErrorMemoryAllocation;
+    if (!ok(alloc_dev_clean_((void**)&d_moe_perm_inv_chunk_, mc * (size_t)E::kTopK * sizeof(int)))) return cudaErrorMemoryAllocation;
+    if (!ok(alloc_dev_clean_((void**)&d_moe_shared_chunk_, mc * d_model * sizeof(float)))) return cudaErrorMemoryAllocation;
+    return cudaSuccess;
+}
+
+void C3GpuEngine::free_chunk_scratch_() {
+    using D = C3Mamba2Dims;
+    using A = C3AttnDims;
+    using E = C3MoeDims;
+    const size_t mc = (size_t)(max_chunk_ > 0 ? max_chunk_ : 0);
+    const size_t d_model = (size_t)A::kDModel;
+    free_dev_((void**)&d_tok_chunk_, mc * sizeof(int));
+    free_dev_((void**)&d_x_chunk_, mc * d_model * sizeof(float));
+    free_dev_((void**)&d_x_norm_chunk_, mc * d_model * sizeof(float));
+    free_dev_((void**)&d_x_bf16_chunk_, mc * d_model * 2u);
+    free_dev_((void**)&d_ip_chunk_, mc * (size_t)D::kInProjRows * sizeof(float));
+    free_dev_((void**)&d_conv_out_chunk_, mc * (size_t)D::kXBC * sizeof(float));
+    free_dev_((void**)&d_dt_chunk_, mc * (size_t)D::kDt * sizeof(float));
+    free_dev_((void**)&d_decay_chunk_, mc * (size_t)D::kDt * sizeof(float));
+    free_dev_((void**)&d_y_chunk_, mc * (size_t)D::kDInner * sizeof(float));
+    free_dev_((void**)&d_vec_bf16_chunk_, mc * (size_t)A::kQDim * 2u);
+    free_dev_((void**)&d_m_out_chunk_, mc * d_model * sizeof(float));
+    free_dev_((void**)&d_attn_q_chunk_, mc * (size_t)A::kQDim * sizeof(float));
+    free_dev_((void**)&d_attn_k_chunk_, mc * (size_t)A::kKVDim * sizeof(float));
+    free_dev_((void**)&d_attn_v_chunk_, mc * (size_t)A::kKVDim * sizeof(float));
+    free_dev_((void**)&d_attn_heads_chunk_, mc * (size_t)A::kQDim * sizeof(float));
+    free_dev_((void**)&d_gate_logits_chunk_, mc * (size_t)E::kNExperts * sizeof(float));
+    free_dev_((void**)&d_gate_scores_chunk_, mc * (size_t)E::kNExperts * sizeof(float));
+    free_dev_((void**)&d_expert_ids_chunk_, mc * (size_t)E::kTopK * sizeof(int));
+    free_dev_((void**)&d_expert_weights_chunk_, mc * (size_t)E::kTopK * sizeof(float));
+    free_dev_((void**)&d_moe_obuf_chunk_, mc * (size_t)E::kTopK * d_model * sizeof(float));
+    free_dev_((void**)&d_moe_h_chunk_, mc * (size_t)E::kTopK * (size_t)E::kMoeIntermediate * sizeof(float));
+    free_dev_((void**)&d_moe_h_bf16_chunk_, mc * (size_t)E::kTopK * (size_t)E::kMoeIntermediate * 2u);
+    free_dev_((void**)&d_moe_xg_chunk_, mc * (size_t)E::kTopK * d_model * 2u);
+    free_dev_((void**)&d_moe_perm_chunk_, mc * (size_t)E::kTopK * sizeof(int));
+    free_dev_((void**)&d_moe_perm_inv_chunk_, mc * (size_t)E::kTopK * sizeof(int));
+    free_dev_((void**)&d_moe_shared_chunk_, mc * d_model * sizeof(float));
+}
+
+int C3GpuEngine::set_prefill_chunk(int target_chunk, uint64_t reserve_bytes, cudaStream_t stream) {
+    using A = C3AttnDims;
+    using E = C3MoeDims;
+    if (!inited_ || cpu_miss_active_) return max_chunk_;
+    if (target_chunk < plan::kC3PrefillChunkDefault) target_chunk = plan::kC3PrefillChunkDefault;
+    if (target_chunk > kC3GpuPrefillMaxTokens) target_chunk = kC3GpuPrefillMaxTokens;
+    if (target_chunk == max_chunk_) return max_chunk_;
+
+    if (stream != nullptr) cudaStreamSynchronize(stream);
+    if (h2d_stream_ != nullptr) cudaStreamSynchronize(h2d_stream_);
+
+    const int old_chunk = max_chunk_;
+    const int old_slots = resident_slots_;
+    const size_t old_pool_bytes = (size_t)old_slots * expert_bytes_;
+
+    if (d_expert_pool_ != nullptr) {
+        lru_.reset(0, total_experts_);
+        free_dev_((void**)&d_expert_pool_, old_pool_bytes);
+        resident_slots_ = 0;
+    }
+    free_chunk_scratch_();
+
+    const int cands[] = {4096, 2048, 1024, 512};
+    int chosen = plan::kC3PrefillChunkDefault;
+    size_t pool_slots = 0;
+    bool ok = false;
+    for (int cand : cands) {
+        if (cand > target_chunk) continue;
+        max_chunk_ = cand;
+        if (alloc_chunk_scratch_(cand) != cudaSuccess) {
+            cudaGetLastError();
+            continue;
+        }
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+            cudaGetLastError();
+            free_chunk_scratch_();
+            continue;
+        }
+        const uint64_t room =
+            static_cast<uint64_t>(free_b) > reserve_bytes
+                ? static_cast<uint64_t>(free_b) - reserve_bytes
+                : 0u;
+        size_t slots = expert_bytes_ > 0 ? static_cast<size_t>(room / expert_bytes_) : 0u;
+        if (slots > static_cast<size_t>(total_experts_)) slots = static_cast<size_t>(total_experts_);
+        // For burst chunks (>512), require >= 256 VRAM expert slots so KV growth and hot
+        // routing never get starved; otherwise step down to the next smaller chunk cleanly.
+        if (cand > plan::kC3PrefillChunkDefault && total_experts_ > 0 && slots < 256u) {
+            free_chunk_scratch_();
+            continue;
+        }
+        chosen = cand;
+        pool_slots = slots;
+        ok = true;
+        break;
+    }
+    if (!ok) {
+        max_chunk_ = plan::kC3PrefillChunkDefault;
+        chosen = plan::kC3PrefillChunkDefault;
+        alloc_chunk_scratch_(chosen);
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && expert_bytes_ > 0) {
+            const uint64_t room =
+                static_cast<uint64_t>(free_b) > reserve_bytes
+                    ? static_cast<uint64_t>(free_b) - reserve_bytes
+                    : 0u;
+            pool_slots = std::min<size_t>(static_cast<size_t>(room / expert_bytes_),
+                                          static_cast<size_t>(total_experts_));
+        }
+    }
+
+    // Resize pinned chunk host staging buffers to match `chosen`.
+    const size_t new_stage_ints = (size_t)chosen * (size_t)(1 + 4 * E::kTopK);
+    if (h_stage_chunk_ != nullptr) {
+        cudaFreeHost(h_stage_chunk_);
+        h_stage_chunk_ = nullptr;
+    }
+    if (cudaHostAlloc((void**)&h_stage_chunk_, new_stage_ints * sizeof(int),
+                      cudaHostAllocDefault) != cudaSuccess) {
+        cudaGetLastError();
+        // Emergency fallback to 512 if host pinning failed
+        free_chunk_scratch_();
+        chosen = plan::kC3PrefillChunkDefault;
+        max_chunk_ = chosen;
+        alloc_chunk_scratch_(chosen);
+        cudaHostAlloc((void**)&h_stage_chunk_,
+                      (size_t)chosen * (size_t)(1 + 4 * E::kTopK) * sizeof(int),
+                      cudaHostAllocDefault);
+    }
+    if (cfg_.compact_trunk) {
+        if (h_embed_chunk_ != nullptr) {
+            cudaFreeHost(h_embed_chunk_);
+            h_embed_chunk_ = nullptr;
+        }
+        cudaHostAlloc((void**)&h_embed_chunk_,
+                      (size_t)chosen * (size_t)A::kDModel * sizeof(float),
+                      cudaHostAllocDefault);
+    }
+
+    while (pool_slots > 0 &&
+           alloc_dev_clean_((void**)&d_expert_pool_, pool_slots * expert_bytes_) != cudaSuccess) {
+        cudaGetLastError();
+        --pool_slots;
+    }
+    lru_.reset((int)pool_slots, total_experts_);
+    resident_slots_ = (int)pool_slots;
+    max_chunk_ = chosen;
+    invalidate_graphs_();
+    std::fprintf(stderr, "[c3] elastic chunk %d -> %d (pool %d -> %zu slots)\n",
+                 old_chunk, chosen, old_slots, pool_slots);
+    return max_chunk_;
 }
 
 // The growth's step 2: the written prefixes move plane-by-plane (24 per slot; the
@@ -5345,20 +5489,26 @@ cudaError_t C3GpuEngine::prefill_chunk(int slot, const int* tokens, int n_tokens
         C3_GPU_CUDA_CHECK(c3_gpu_launch_residual_add(d_x_chunk_, d_m_out_chunk_, C * d_model, stream));
         // The parity block capture's point 1 + bi: the residual stream after block bi.
         C3_GPU_CUDA_CHECK(capture_block_rows_(1 + bi, d_x_chunk_, stream));
-        if (dflash2_ != nullptr && spec_tap_slot_[(size_t)bi] >= 0 && C <= spec_taps_cap_) {
+        if (dflash2_ != nullptr && spec_tap_slot_[(size_t)bi] >= 0) {
+            const int cap = spec_taps_cap_;
+            const int take = C <= cap ? C : cap;
+            const int skip = C - take;
             const int ts = spec_tap_slot_[(size_t)bi];
             const size_t dst_pitch = (size_t)spec_n_taps_ * (size_t)d_model * sizeof(float);
             const size_t src_pitch = (size_t)d_model * sizeof(float);
             C3_GPU_CUDA_CHECK(cudaMemcpy2DAsync(
                 d_spec_taps_ + (size_t)ts * (size_t)d_model, dst_pitch,
-                d_x_chunk_, src_pitch, src_pitch, (size_t)C,
+                d_x_chunk_ + (size_t)skip * (size_t)d_model, src_pitch, src_pitch, (size_t)take,
                 cudaMemcpyDeviceToDevice, stream));
         }
     }
 
     kv_pos_[(size_t)slot] = pos + C;
-    if (dflash2_ != nullptr && !spec_verifying_ && C <= spec_taps_cap_) {
-        C3_GPU_CUDA_CHECK(spec_push_taps_dev_(pos, C, stream));
+    if (dflash2_ != nullptr && !spec_verifying_) {
+        const int cap = spec_taps_cap_;
+        const int take = C <= cap ? C : cap;
+        const int skip = C - take;
+        C3_GPU_CUDA_CHECK(spec_push_taps_dev_(pos + skip, take, stream));
     }
 
     if (!need_logits) return cudaSuccess;
@@ -5564,7 +5714,9 @@ bool C3GpuEngine::spec_load_dflash2(const std::string& gguf_path, int causal_ove
     }
 
     // Allocate device-side Mamba-2 rollback buffers (~55 MiB) + tap staging buffer.
-    spec_taps_cap_ = std::max(max_chunk_, spec::kC3Df2MaxBlock);
+    // Cap tap staging at 512 tokens (~27 MiB) even when elastic/large prefill bursts to
+    // 2048/4096: prefill_chunk pushes the tail 512 tokens into DFlash2's sliding window.
+    spec_taps_cap_ = std::min(std::max(max_chunk_, spec::kC3Df2MaxBlock), 512);
     const size_t conv_b = (size_t)n_mamba_ * (size_t)D::kConvStatePerSlot * sizeof(float);
     const size_t ssm_b = (size_t)n_mamba_ * (size_t)D::kSsmStatePerSlot * sizeof(float);
     const size_t ip_b =

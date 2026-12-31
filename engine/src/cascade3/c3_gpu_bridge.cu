@@ -270,6 +270,13 @@ int c3_gpu_bridge_prefill_chunk_max(C3GpuBridge engine) {
     return engine == nullptr ? 0 : impl(engine).prefill_chunk_max();
 }
 
+int c3_gpu_bridge_set_prefill_chunk(C3GpuBridge engine, int target_chunk, uint64_t reserve_bytes,
+                                    void* stream) {
+    if (engine == nullptr) return 0;
+    return impl(engine).set_prefill_chunk(target_chunk, reserve_bytes,
+                                          static_cast<cudaStream_t>(stream));
+}
+
 const char* c3_gpu_bridge_last_note(C3GpuBridge engine) {
     return engine == nullptr ? "" : impl(engine).last_growth_note().c_str();
 }

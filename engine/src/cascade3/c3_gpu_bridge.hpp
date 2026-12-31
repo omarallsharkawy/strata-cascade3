@@ -233,6 +233,10 @@ int c3_gpu_bridge_prefill_chunk(C3GpuBridge engine, int slot, const int* tokens,
 // The largest token count the chunked prefill accepts (init's chunk-scratch sizing).
 int c3_gpu_bridge_prefill_chunk_max(C3GpuBridge engine);
 
+// Elastic prefill-chunk resize (4096/2048 during big prefill -> 512 for full VRAM pool during decode).
+int c3_gpu_bridge_set_prefill_chunk(C3GpuBridge engine, int target_chunk, uint64_t reserve_bytes,
+                                    void* stream);
+
 // The last failed KV growth's one-line note (empty when none): the tier step, the ask vs
 // the measured free bytes, the pool release and the token count reached - what the
 // caller's error line carries in parens.  C3GpuEngine::last_growth_note.

@@ -1099,6 +1099,12 @@ public:
     // The largest token count prefill_chunk accepts (init's chunk-scratch sizing).
     int prefill_chunk_max() const { return max_chunk_; }
 
+    // Elastic prefill-chunk resize: resizes chunk scratch buffers to `target_chunk`
+    // (stepping down target_chunk -> 2048 -> 1024 -> 512 if VRAM is tight) and rebuilds
+    // the VRAM expert pool to fill all remaining free VRAM minus `reserve_bytes`.
+    // Returns the active max_chunk_ after resize.
+    int set_prefill_chunk(int target_chunk, uint64_t reserve_bytes, cudaStream_t stream);
+
     // The last failed KV growth's one-line note (empty when none): the tier step, the ask
     // vs the measured free bytes, the pool release and the token count reached - what the
     // caller's error line carries in parens.  Cleared at every growth attempt.
@@ -1180,6 +1186,8 @@ private:
     cudaError_t alloc_dev_clean_(void** dst, size_t bytes);
     // The growth path's inverse: frees a tracked allocation (vram_bytes_ follows).
     void free_dev_(void** dst, size_t bytes);
+    cudaError_t alloc_chunk_scratch_(int chunk);
+    void free_chunk_scratch_();
 
     // The elastic tier ladder's gate: when the slot's kv_pos + need would pass the ALLOCATED
     // tier, grow it (the design's evict-free / swap-KV / re-pool sequence) on the caller's
