@@ -3287,13 +3287,12 @@ public:
             bool sampled_in_tail = false;
             if (rem > 1 && prefill_chunk_cap_ > 1) {
                 const int chunk = prefill_chunk_serve_;  // the served ask, capped by the engine (init_engine)
-                // The one interior checkpoint this prefill saves: the LAST grid point below the
-                // prompt's end (kC3CheckpointGrid).  save_interior_checkpoint_ is best-effort and
-                // silent on the paths that skip it; see there.
+                // The one interior checkpoint this prefill saves: align the grid to at least
+                // chunk so --prefill-chunk 2048/4096 is never chopped back down to 1024!
+                const size_t ckpt_grid =
+                    std::max<size_t>(kC3CheckpointGrid, static_cast<size_t>(chunk));
                 const size_t last_grid =
-                    n_prompt > kC3CheckpointGrid
-                        ? ((n_prompt - 1) / kC3CheckpointGrid) * kC3CheckpointGrid
-                        : 0;
+                    n_prompt > ckpt_grid ? ((n_prompt - 1) / ckpt_grid) * ckpt_grid : 0;
                 size_t i = start;
                 while (i < n_prompt) {
                     if (prefill_stop_ && prefill_stop_()) {
@@ -3302,9 +3301,11 @@ public:
                         return false;
                     }
                     size_t take = std::min<size_t>(static_cast<size_t>(chunk), n_prompt - i);
-                    // A chunk ends on the checkpoint grid, so the interior save below lands on an
-                    // exact boundary from any start (the Metal serve's chunk shape).
-                    take = std::min<size_t>(take, kC3CheckpointGrid - i % kC3CheckpointGrid);
+                    // Only align the chunk that crosses last_grid so full 2048/4096 chunks
+                    // run unsplit while still saving the exact interior checkpoint.
+                    if (last_grid > 0 && i < last_grid && i + take > last_grid) {
+                        take = last_grid - i;
+                    }
                     const bool last = (i + take == n_prompt);
                     const bool tail_sampled = sampled && last;
                     const gpu::C3SampleParams p{req.temperature, req.top_p, req.top_k};
